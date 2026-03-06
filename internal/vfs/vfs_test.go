@@ -1,0 +1,245 @@
+package vfs
+
+import (
+	"testing"
+
+	"github.com/shxms/slate/internal/provider"
+	"github.com/shxms/slate/internal/provider/memory"
+	"github.com/shxms/slate/internal/state"
+)
+
+func newTestVFS(t *testing.T) *VFS {
+	t.Helper()
+	e, err := state.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+	t.Cleanup(func() { e.Close() })
+
+	mem := memory.New(e)
+	providers := map[string]provider.Provider{
+		mem.Prefix(): mem,
+	}
+	return New(e, "base", providers)
+}
+
+func TestVFSRootList(t *testing.T) {
+	v := newTestVFS(t)
+
+	entries, err := v.List("/")
+	if err != nil {
+		t.Fatalf("list root: %v", err)
+	}
+
+	names := map[string]bool{}
+	for _, e := range entries {
+		names[e.Name] = true
+	}
+	if !names["mem"] {
+		t.Fatal("expected 'mem' in root listing")
+	}
+	if !names[".history"] {
+		t.Fatal("expected '.history' in root listing")
+	}
+}
+
+func TestVFSWriteRead(t *testing.T) {
+	v := newTestVFS(t)
+
+	if err := v.Write("/mem/test.md", []byte("hello")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	data, err := v.Read("/mem/test.md")
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if string(data) != "hello" {
+		t.Fatalf("got %q, want %q", data, "hello")
+	}
+}
+
+func TestVFSDelete(t *testing.T) {
+	v := newTestVFS(t)
+
+	v.Write("/mem/f.md", []byte("data"))
+	if err := v.Delete("/mem/f.md"); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+
+	_, err := v.Read("/mem/f.md")
+	if err != state.ErrNotFound {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}
+
+func TestVFSList(t *testing.T) {
+	v := newTestVFS(t)
+
+	v.Write("/mem/a.md", []byte("a"))
+	v.Write("/mem/b.md", []byte("b"))
+
+	entries, err := v.List("/mem")
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+
+	names := map[string]bool{}
+	for _, e := range entries {
+		names[e.Name] = true
+	}
+	if !names["a.md"] || !names["b.md"] {
+		t.Fatalf("unexpected entries: %v", entries)
+	}
+}
+
+func TestVFSStat(t *testing.T) {
+	v := newTestVFS(t)
+
+	v.Write("/mem/f.md", []byte("hello"))
+
+	meta, err := v.Stat("/mem/f.md")
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if meta.Size != 5 {
+		t.Fatalf("size = %d, want 5", meta.Size)
+	}
+}
+
+func TestVFSIsDir(t *testing.T) {
+	v := newTestVFS(t)
+
+	if !v.IsDir("/") {
+		t.Fatal("/ should be dir")
+	}
+	if !v.IsDir("/mem") {
+		t.Fatal("/mem should be dir")
+	}
+
+	v.Write("/mem/f.md", []byte("x"))
+	if v.IsDir("/mem/f.md") {
+		t.Fatal("/mem/f.md should not be dir")
+	}
+}
+
+func TestVFSRename(t *testing.T) {
+	v := newTestVFS(t)
+
+	v.Write("/mem/old.md", []byte("content"))
+
+	if err := v.Rename("/mem/old.md", "/mem/new.md"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+
+	_, err := v.Read("/mem/old.md")
+	if err != state.ErrNotFound {
+		t.Fatalf("old file should be gone")
+	}
+
+	data, err := v.Read("/mem/new.md")
+	if err != nil {
+		t.Fatalf("read new: %v", err)
+	}
+	if string(data) != "content" {
+		t.Fatalf("got %q", data)
+	}
+}
+
+func TestVFSNoProviderError(t *testing.T) {
+	v := newTestVFS(t)
+
+	_, err := v.Read("/unknown/f.md")
+	if err != state.ErrNotFound {
+		t.Fatalf("expected ErrNotFound for unknown provider, got %v", err)
+	}
+}
+
+func TestVFSHistoryReadOnly(t *testing.T) {
+	v := newTestVFS(t)
+
+	err := v.Write("/.history/HEAD~1/mem/f.md", []byte("x"))
+	if err == nil {
+		t.Fatal("expected error writing to history")
+	}
+
+	err = v.Delete("/.history/HEAD~1/mem/f.md")
+	if err == nil {
+		t.Fatal("expected error deleting from history")
+	}
+}
+
+func TestVFSHistoryList(t *testing.T) {
+	v := newTestVFS(t)
+
+	entries, err := v.List("/.history")
+	if err != nil {
+		t.Fatalf("list history: %v", err)
+	}
+	if len(entries) != maxHistoryN {
+		t.Fatalf("got %d entries, want %d", len(entries), maxHistoryN)
+	}
+	if entries[0].Name != "HEAD~1" {
+		t.Fatalf("first entry = %s, want HEAD~1", entries[0].Name)
+	}
+}
+
+func TestVFSHistoryRead(t *testing.T) {
+	v := newTestVFS(t)
+
+	v.Write("/mem/f.md", []byte("v1"))
+	v.Write("/mem/f.md", []byte("v2"))
+
+	// HEAD~1 should give us v1
+	data, err := v.Read("/.history/HEAD~1/mem/f.md")
+	if err != nil {
+		t.Fatalf("read history: %v", err)
+	}
+	if string(data) != "v1" {
+		t.Fatalf("got %q, want %q", data, "v1")
+	}
+}
+
+func TestVFSHistoryPerFile(t *testing.T) {
+	v := newTestVFS(t)
+
+	// Interleave writes to a.md and b.md
+	v.Write("/mem/a.md", []byte("a1"))
+	v.Write("/mem/b.md", []byte("b1"))
+	v.Write("/mem/a.md", []byte("a2"))
+	v.Write("/mem/b.md", []byte("b2"))
+
+	// HEAD~1 for a.md should be a1 (per-file), not affected by b.md writes
+	data, err := v.Read("/.history/HEAD~1/mem/a.md")
+	if err != nil {
+		t.Fatalf("read history a.md HEAD~1: %v", err)
+	}
+	if string(data) != "a1" {
+		t.Fatalf("a.md HEAD~1: got %q, want %q", data, "a1")
+	}
+
+	// HEAD~1 for b.md should be b1
+	data, err = v.Read("/.history/HEAD~1/mem/b.md")
+	if err != nil {
+		t.Fatalf("read history b.md HEAD~1: %v", err)
+	}
+	if string(data) != "b1" {
+		t.Fatalf("b.md HEAD~1: got %q, want %q", data, "b1")
+	}
+}
+
+func TestVFSPathValidation(t *testing.T) {
+	v := newTestVFS(t)
+
+	// Null byte
+	err := v.Write("/mem/bad\x00file.md", []byte("x"))
+	if err == nil {
+		t.Fatal("expected error for null byte in path")
+	}
+
+	// Path traversal
+	_, err = v.Read("/mem/../etc/passwd")
+	if err == nil {
+		t.Fatal("expected error for .. in path")
+	}
+}

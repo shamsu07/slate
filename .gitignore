@@ -1,0 +1,9 @@
+bin/
+/slate
+*.db
+*.db-wal
+*.db-shm
+.slate/
+*.test
+coverage.out
+docs/dev/

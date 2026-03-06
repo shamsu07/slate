@@ -1,0 +1,48 @@
+package cli
+
+import (
+	"fmt"
+
+	"github.com/shxms/slate/internal/state"
+	"github.com/shxms/slate/pkg/config"
+	"github.com/spf13/cobra"
+)
+
+var historyLimit int
+
+var historyCmd = &cobra.Command{
+	Use:   "history [path]",
+	Short: "Show commit history for a file",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, err := config.Load(cfgSlateDir)
+		if err != nil {
+			return fmt.Errorf("loading config: %w", err)
+		}
+
+		engine, err := state.Open(cfg.DBPath())
+		if err != nil {
+			return fmt.Errorf("opening database: %w", err)
+		}
+		defer engine.Close()
+
+		commits, err := engine.CommitLog("base", args[0], historyLimit)
+		if err != nil {
+			return fmt.Errorf("reading history: %w", err)
+		}
+
+		if len(commits) == 0 {
+			fmt.Fprintln(cmd.OutOrStdout(), "No history found")
+			return nil
+		}
+
+		for _, c := range commits {
+			fmt.Fprintf(cmd.OutOrStdout(), "%s %s %s %s\n", c.ID[:12], c.Timestamp, c.Op, c.Path)
+		}
+		return nil
+	},
+}
+
+func init() {
+	historyCmd.Flags().IntVarP(&historyLimit, "limit", "n", 20, "max entries to show")
+}

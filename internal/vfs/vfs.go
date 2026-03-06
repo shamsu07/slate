@@ -1,0 +1,370 @@
+package vfs
+
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/shxms/slate/internal/provider"
+	"github.com/shxms/slate/internal/state"
+)
+
+const maxPathLen = 4096
+
+func validatePath(path string) error {
+	if len(path) > maxPathLen {
+		return fmt.Errorf("%w: path exceeds %d bytes", state.ErrPathInvalid, maxPathLen)
+	}
+	for i := 0; i < len(path); i++ {
+		if path[i] == 0 {
+			return fmt.Errorf("%w: path contains null byte", state.ErrPathInvalid)
+		}
+	}
+	if !strings.HasPrefix(path, "/") {
+		return fmt.Errorf("%w: path must start with /", state.ErrPathInvalid)
+	}
+	for _, part := range strings.Split(path, "/") {
+		if part == ".." {
+			return fmt.Errorf("%w: path contains '..' component", state.ErrPathInvalid)
+		}
+	}
+	return nil
+}
+
+const (
+	historyPrefix = ".history"
+	maxHistoryN   = 50
+)
+
+func HistoryDepthLimit() int {
+	return maxHistoryN
+}
+
+type VFS struct {
+	providers map[string]provider.Provider
+	engine    *state.Engine
+	sessionID string
+}
+
+func New(engine *state.Engine, sessionID string, providers map[string]provider.Provider) *VFS {
+	return &VFS{
+		providers: providers,
+		engine:    engine,
+		sessionID: sessionID,
+	}
+}
+
+func (v *VFS) SessionID() string { return v.sessionID }
+
+type historyRef struct {
+	n    int    // -1 means listing .history/ itself
+	path string // empty means listing HEAD~N/
+}
+
+func (v *VFS) Stat(path string) (*state.FileMeta, error) {
+	path = cleanPath(path)
+	if err := validatePath(path); err != nil {
+		return nil, err
+	}
+
+	if path == "/" {
+		return &state.FileMeta{Path: "/", Size: 0}, nil
+	}
+
+	// History virtual directory
+	if ref, ok := parseHistoryPath(path); ok {
+		return v.statHistory(ref)
+	}
+
+	// Provider prefix directory
+	clean := strings.TrimPrefix(path, "/")
+	if _, ok := v.providers[clean]; ok {
+		return &state.FileMeta{Path: path, Size: 0}, nil
+	}
+
+	prov, rel, ok := v.resolveProvider(path)
+	if !ok {
+		return nil, state.ErrNotFound
+	}
+
+	meta, err := prov.Stat(v.sessionID, rel)
+	if err == nil {
+		return meta, nil
+	}
+
+	// Try as directory
+	entries, err := prov.List(v.sessionID, rel)
+	if err == nil && len(entries) > 0 {
+		return &state.FileMeta{Path: path, Size: 0}, nil
+	}
+
+	return nil, state.ErrNotFound
+}
+
+func (v *VFS) IsDir(path string) bool {
+	path = cleanPath(path)
+
+	if path == "/" {
+		return true
+	}
+
+	if ref, ok := parseHistoryPath(path); ok {
+		return ref.n == -1 || ref.path == ""
+	}
+
+	clean := strings.TrimPrefix(path, "/")
+	if _, ok := v.providers[clean]; ok {
+		return true
+	}
+
+	prov, rel, ok := v.resolveProvider(path)
+	if !ok {
+		return false
+	}
+
+	// If it stats as a file, it's not a dir
+	if _, err := prov.Stat(v.sessionID, rel); err == nil {
+		return false
+	}
+
+	// Check if it has children
+	entries, err := prov.List(v.sessionID, rel)
+	return err == nil && len(entries) > 0
+}
+
+func (v *VFS) Read(path string) ([]byte, error) {
+	path = cleanPath(path)
+	if err := validatePath(path); err != nil {
+		return nil, err
+	}
+
+	if ref, ok := parseHistoryPath(path); ok {
+		return v.readHistory(ref)
+	}
+
+	prov, rel, ok := v.resolveProvider(path)
+	if !ok {
+		return nil, state.ErrNotFound
+	}
+
+	return prov.Read(v.sessionID, rel)
+}
+
+func (v *VFS) Write(path string, data []byte) error {
+	path = cleanPath(path)
+	if err := validatePath(path); err != nil {
+		return err
+	}
+
+	if _, ok := parseHistoryPath(path); ok {
+		return fmt.Errorf("history is read-only")
+	}
+
+	prov, rel, ok := v.resolveProvider(path)
+	if !ok {
+		return fmt.Errorf("no provider for path: %s", path)
+	}
+
+	_, err := prov.Write(v.sessionID, rel, data)
+	return err
+}
+
+func (v *VFS) Delete(path string) error {
+	path = cleanPath(path)
+	if err := validatePath(path); err != nil {
+		return err
+	}
+
+	if _, ok := parseHistoryPath(path); ok {
+		return fmt.Errorf("history is read-only")
+	}
+
+	prov, rel, ok := v.resolveProvider(path)
+	if !ok {
+		return fmt.Errorf("no provider for path: %s", path)
+	}
+
+	_, err := prov.Delete(v.sessionID, rel)
+	return err
+}
+
+func (v *VFS) List(dirPath string) ([]state.DirEntry, error) {
+	dirPath = cleanPath(dirPath)
+	if err := validatePath(dirPath); err != nil {
+		return nil, err
+	}
+
+	if dirPath == "/" {
+		var entries []state.DirEntry
+		prefixes := make([]string, 0, len(v.providers))
+		for prefix := range v.providers {
+			prefixes = append(prefixes, prefix)
+		}
+		sort.Strings(prefixes)
+		for _, prefix := range prefixes {
+			entries = append(entries, state.DirEntry{Name: prefix, IsDir: true})
+		}
+		entries = append(entries, state.DirEntry{Name: historyPrefix, IsDir: true})
+		return entries, nil
+	}
+
+	if ref, ok := parseHistoryPath(dirPath); ok {
+		return v.listHistory(ref)
+	}
+
+	prov, rel, ok := v.resolveProvider(dirPath)
+	if !ok {
+		return nil, state.ErrNotFound
+	}
+
+	return prov.List(v.sessionID, rel)
+}
+
+func (v *VFS) Rename(oldPath, newPath string) error {
+	oldPath = cleanPath(oldPath)
+	newPath = cleanPath(newPath)
+	if err := validatePath(oldPath); err != nil {
+		return err
+	}
+	if err := validatePath(newPath); err != nil {
+		return err
+	}
+
+	if _, ok := parseHistoryPath(oldPath); ok {
+		return fmt.Errorf("history is read-only")
+	}
+	if _, ok := parseHistoryPath(newPath); ok {
+		return fmt.Errorf("history is read-only")
+	}
+
+	oldProv, oldRel, ok := v.resolveProvider(oldPath)
+	if !ok {
+		return fmt.Errorf("no provider for path: %s", oldPath)
+	}
+	newProv, newRel, ok := v.resolveProvider(newPath)
+	if !ok {
+		return fmt.Errorf("no provider for path: %s", newPath)
+	}
+
+	data, err := oldProv.Read(v.sessionID, oldRel)
+	if err != nil {
+		return err
+	}
+
+	if _, err := newProv.Write(v.sessionID, newRel, data); err != nil {
+		return err
+	}
+	if _, err := oldProv.Delete(v.sessionID, oldRel); err != nil {
+		return err
+	}
+	return nil
+}
+
+// History helpers
+
+func (v *VFS) statHistory(ref *historyRef) (*state.FileMeta, error) {
+	if ref.n == -1 || ref.path == "" {
+		return &state.FileMeta{Path: "", Size: 0}, nil
+	}
+
+	commitID, err := v.engine.HeadMinusNForPath(v.sessionID, ref.path, ref.n)
+	if err != nil {
+		// Might be a directory prefix
+		return &state.FileMeta{Path: ref.path, Size: 0}, nil
+	}
+	data, err := v.engine.ReadAt(v.sessionID, ref.path, commitID)
+	if err != nil {
+		return &state.FileMeta{Path: ref.path, Size: 0}, nil
+	}
+	return &state.FileMeta{Path: ref.path, Size: int64(len(data))}, nil
+}
+
+func (v *VFS) readHistory(ref *historyRef) ([]byte, error) {
+	if ref.n == -1 || ref.path == "" {
+		return nil, fmt.Errorf("cannot read directory")
+	}
+
+	commitID, err := v.engine.HeadMinusNForPath(v.sessionID, ref.path, ref.n)
+	if err != nil {
+		return nil, state.ErrNotFound
+	}
+	return v.engine.ReadAt(v.sessionID, ref.path, commitID)
+}
+
+func (v *VFS) listHistory(ref *historyRef) ([]state.DirEntry, error) {
+	if ref.n == -1 {
+		entries := make([]state.DirEntry, maxHistoryN)
+		for i := 1; i <= maxHistoryN; i++ {
+			entries[i-1] = state.DirEntry{
+				Name:  fmt.Sprintf("HEAD~%d", i),
+				IsDir: true,
+			}
+		}
+		return entries, nil
+	}
+	// Under HEAD~N, list provider prefixes
+	var entries []state.DirEntry
+	for prefix := range v.providers {
+		entries = append(entries, state.DirEntry{Name: prefix, IsDir: true})
+	}
+	return entries, nil
+}
+
+// Internal helpers
+
+func (v *VFS) resolveProvider(path string) (provider.Provider, string, bool) {
+	clean := strings.TrimPrefix(path, "/")
+	parts := strings.SplitN(clean, "/", 2)
+	if len(parts) == 0 {
+		return nil, "", false
+	}
+	p, ok := v.providers[parts[0]]
+	if !ok {
+		return nil, "", false
+	}
+	rel := ""
+	if len(parts) > 1 {
+		rel = parts[1]
+	}
+	return p, rel, true
+}
+
+func parseHistoryPath(fullPath string) (*historyRef, bool) {
+	parts := strings.SplitN(strings.TrimPrefix(fullPath, "/"), "/", 3)
+	if len(parts) < 1 || parts[0] != historyPrefix {
+		return nil, false
+	}
+	if len(parts) < 2 {
+		return &historyRef{n: -1}, true
+	}
+
+	head := parts[1]
+	if !strings.HasPrefix(head, "HEAD~") {
+		return nil, false
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(head, "HEAD~"))
+	if err != nil || n < 1 || n > maxHistoryN {
+		return nil, false
+	}
+
+	var path string
+	if len(parts) == 3 {
+		path = "/" + parts[2]
+	}
+	return &historyRef{n: n, path: path}, true
+}
+
+func cleanPath(p string) string {
+	if p == "" || p == "." {
+		return "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	p = strings.TrimSuffix(p, "/")
+	if p == "" {
+		return "/"
+	}
+	return p
+}

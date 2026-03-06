@@ -1,0 +1,464 @@
+package state
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
+)
+
+type Engine struct {
+	writer  *sql.DB
+	reader  *sql.DB
+	writeMu sync.Mutex
+	lifeMu  sync.RWMutex
+	closed  bool
+}
+
+func Open(dbPath string) (*Engine, error) {
+	// For :memory: databases, use a shared cache URI so reader and writer
+	// access the same in-memory database.
+	writerDSN := dbPath + "?_journal_mode=WAL&_synchronous=NORMAL&cache=shared"
+	readerDSN := dbPath + "?_journal_mode=WAL&mode=ro&cache=shared"
+	if dbPath == ":memory:" {
+		writerDSN = "file::memory:?cache=shared&_journal_mode=WAL&_synchronous=NORMAL"
+		readerDSN = "file::memory:?cache=shared&mode=ro"
+	}
+
+	writer, err := sql.Open("sqlite3", writerDSN)
+	if err != nil {
+		return nil, fmt.Errorf("open writer: %w", err)
+	}
+	writer.SetMaxOpenConns(1)
+
+	if err := applyMigrations(writer); err != nil {
+		writer.Close()
+		return nil, fmt.Errorf("init schema: %w", err)
+	}
+
+	// Tune writer
+	for _, pragma := range []string{
+		"PRAGMA mmap_size=268435456",
+		"PRAGMA cache_size=-65536",
+	} {
+		if _, err := writer.Exec(pragma); err != nil {
+			writer.Close()
+			return nil, fmt.Errorf("apply writer pragma %q: %w", pragma, err)
+		}
+	}
+
+	reader, err := sql.Open("sqlite3", readerDSN)
+	if err != nil {
+		writer.Close()
+		return nil, fmt.Errorf("open reader: %w", err)
+	}
+	reader.SetMaxOpenConns(4)
+
+	for _, pragma := range []string{
+		"PRAGMA mmap_size=268435456",
+		"PRAGMA cache_size=-65536",
+	} {
+		if _, err := reader.Exec(pragma); err != nil {
+			reader.Close()
+			writer.Close()
+			return nil, fmt.Errorf("apply reader pragma %q: %w", pragma, err)
+		}
+	}
+
+	return &Engine{writer: writer, reader: reader}, nil
+}
+
+func (e *Engine) Close() error {
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+	if e.closed {
+		return nil
+	}
+	e.closed = true
+	if err := e.reader.Close(); err != nil {
+		_ = e.writer.Close()
+		return err
+	}
+	return e.writer.Close()
+}
+
+func (e *Engine) Read(sessionID, path string) ([]byte, error) {
+	if err := e.beginRead(); err != nil {
+		return nil, err
+	}
+	defer e.endRead()
+
+	var content []byte
+	var op string
+	err := e.reader.QueryRow(`
+		SELECT fe.content, c.op FROM file_entries fe
+		JOIN commits c ON fe.commit_id = c.id
+		WHERE fe.path = ? AND fe.session_id IN (?, 'base')
+		ORDER BY CASE WHEN fe.session_id = ? THEN 0 ELSE 1 END, fe.id DESC
+		LIMIT 1`,
+		path, sessionID, sessionID,
+	).Scan(&content, &op)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if op == "delete" {
+		return nil, ErrNotFound
+	}
+	return content, nil
+}
+
+func (e *Engine) Write(sessionID, path string, data []byte) (CommitID, error) {
+	if err := e.beginWrite(); err != nil {
+		return "", err
+	}
+	defer e.endWrite()
+
+	tx, err := e.writer.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+
+	now := time.Now().UTC()
+	parentID, err := latestCommitID(tx, sessionID, path)
+	if err != nil {
+		return "", err
+	}
+	commitID := computeCommitID(parentID, path, hashContent(data), now)
+
+	_, err = tx.Exec(`INSERT INTO commits (id, parent_id, session_id, path, op, timestamp) VALUES (?, NULLIF(?, ''), ?, ?, 'write', ?)`,
+		commitID, parentID, sessionID, path, now.Format(time.RFC3339Nano))
+	if err != nil {
+		return "", err
+	}
+
+	_, err = tx.Exec(`INSERT INTO file_entries (commit_id, session_id, path, content, size) VALUES (?, ?, ?, ?, ?)`,
+		commitID, sessionID, path, data, len(data))
+	if err != nil {
+		return "", err
+	}
+
+	return commitID, tx.Commit()
+}
+
+func (e *Engine) Delete(sessionID, path string) (CommitID, error) {
+	if err := e.beginWrite(); err != nil {
+		return "", err
+	}
+	defer e.endWrite()
+
+	tx, err := e.writer.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+
+	now := time.Now().UTC()
+	parentID, err := latestCommitID(tx, sessionID, path)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.Sum256(nil)
+	commitID := computeCommitID(parentID, path, h[:], now)
+
+	_, err = tx.Exec(`INSERT INTO commits (id, parent_id, session_id, path, op, timestamp) VALUES (?, NULLIF(?, ''), ?, ?, 'delete', ?)`,
+		commitID, parentID, sessionID, path, now.Format(time.RFC3339Nano))
+	if err != nil {
+		return "", err
+	}
+
+	_, err = tx.Exec(`INSERT INTO file_entries (commit_id, session_id, path, content, size) VALUES (?, ?, ?, NULL, 0)`,
+		commitID, sessionID, path)
+	if err != nil {
+		return "", err
+	}
+
+	return commitID, tx.Commit()
+}
+
+func (e *Engine) List(sessionID, dirPath string) ([]DirEntry, error) {
+	if err := e.beginRead(); err != nil {
+		return nil, err
+	}
+	defer e.endRead()
+
+	dirPath = strings.TrimSuffix(dirPath, "/") + "/"
+	if dirPath == "/" {
+		dirPath = "/"
+	}
+
+	upper := prefixUpperBound(dirPath)
+	rows, err := e.reader.Query(`
+		WITH latest AS (
+			SELECT fe.path, fe.size, c.op, c.timestamp,
+				ROW_NUMBER() OVER (PARTITION BY fe.path ORDER BY CASE WHEN fe.session_id = ? THEN 0 ELSE 1 END, fe.id DESC) as rn
+			FROM file_entries fe
+			JOIN commits c ON fe.commit_id = c.id
+			WHERE fe.session_id IN (?, 'base')
+			  AND fe.path >= ? AND fe.path < ?
+		)
+		SELECT path, size, op, timestamp FROM latest WHERE rn = 1 AND op = 'write'`,
+		sessionID, sessionID, dirPath, upper,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	seen := make(map[string]bool)
+	var entries []DirEntry
+
+	for rows.Next() {
+		var fullPath, op, modTime string
+		var size int64
+		if err := rows.Scan(&fullPath, &size, &op, &modTime); err != nil {
+			return nil, err
+		}
+
+		rel := strings.TrimPrefix(fullPath, dirPath)
+		if rel == "" {
+			continue
+		}
+
+		parts := strings.SplitN(rel, "/", 2)
+		name := parts[0]
+		isDir := len(parts) > 1
+
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		entries = append(entries, DirEntry{Name: name, IsDir: isDir, Size: size, ModTime: modTime})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Name == entries[j].Name {
+			return !entries[i].IsDir && entries[j].IsDir
+		}
+		return entries[i].Name < entries[j].Name
+	})
+	return entries, nil
+}
+
+func (e *Engine) Stat(sessionID, path string) (*FileMeta, error) {
+	if err := e.beginRead(); err != nil {
+		return nil, err
+	}
+	defer e.endRead()
+
+	var meta FileMeta
+	var op string
+	err := e.reader.QueryRow(`
+		SELECT fe.path, fe.size, fe.created_at, fe.commit_id, c.op, c.timestamp
+		FROM file_entries fe
+		JOIN commits c ON fe.commit_id = c.id
+		WHERE fe.path = ? AND fe.session_id IN (?, 'base')
+		ORDER BY CASE WHEN fe.session_id = ? THEN 0 ELSE 1 END, fe.id DESC
+		LIMIT 1`,
+		path, sessionID, sessionID,
+	).Scan(&meta.Path, &meta.Size, &meta.CreatedAt, &meta.CommitID, &op, &meta.ModTime)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if op == "delete" {
+		return nil, ErrNotFound
+	}
+	return &meta, nil
+}
+
+func (e *Engine) CommitLog(sessionID, path string, limit int) ([]Commit, error) {
+	if err := e.beginRead(); err != nil {
+		return nil, err
+	}
+	defer e.endRead()
+
+	rows, err := e.reader.Query(`
+		SELECT id, COALESCE(parent_id, ''), session_id, path, op, timestamp
+		FROM commits
+		WHERE path = ? AND session_id IN (?, 'base')
+		ORDER BY timestamp DESC
+		LIMIT ?`,
+		path, sessionID, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var commits []Commit
+	for rows.Next() {
+		var c Commit
+		if err := rows.Scan(&c.ID, &c.ParentID, &c.SessionID, &c.Path, &c.Op, &c.Timestamp); err != nil {
+			return nil, err
+		}
+		commits = append(commits, c)
+	}
+	return commits, rows.Err()
+}
+
+func (e *Engine) ReadAt(sessionID, path string, commitID CommitID) ([]byte, error) {
+	if err := e.beginRead(); err != nil {
+		return nil, err
+	}
+	defer e.endRead()
+
+	var content []byte
+	var op string
+	err := e.reader.QueryRow(`
+		SELECT fe.content, c.op FROM file_entries fe
+		JOIN commits c ON fe.commit_id = c.id
+		WHERE fe.commit_id = ? AND fe.path = ?`,
+		commitID, path,
+	).Scan(&content, &op)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if op == "delete" {
+		return nil, ErrNotFound
+	}
+	return content, nil
+}
+
+func (e *Engine) HeadMinusNForPath(sessionID, path string, n int) (CommitID, error) {
+	if err := e.beginRead(); err != nil {
+		return "", err
+	}
+	defer e.endRead()
+
+	var id string
+	err := e.reader.QueryRow(`
+		SELECT id FROM commits
+		WHERE path = ? AND session_id IN (?, 'base')
+		ORDER BY timestamp DESC
+		LIMIT 1 OFFSET ?`,
+		path, sessionID, n,
+	).Scan(&id)
+	if err == sql.ErrNoRows {
+		return "", ErrNotFound
+	}
+	return id, err
+}
+
+func latestCommitID(tx *sql.Tx, sessionID, path string) (string, error) {
+	var id string
+	err := tx.QueryRow(`
+		SELECT id FROM commits
+		WHERE path = ? AND session_id IN (?, 'base')
+		ORDER BY timestamp DESC LIMIT 1`,
+		path, sessionID,
+	).Scan(&id)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+type Stats struct {
+	FileCount   int
+	CommitCount int
+	ActionCount int
+}
+
+func (e *Engine) GetStats(sessionID string) (Stats, error) {
+	if err := e.beginRead(); err != nil {
+		return Stats{}, err
+	}
+	defer e.endRead()
+
+	var s Stats
+	if err := e.reader.QueryRow(`
+		WITH latest AS (
+			SELECT fe.path, c.op,
+				ROW_NUMBER() OVER (
+					PARTITION BY fe.path
+					ORDER BY CASE WHEN fe.session_id = ? THEN 0 ELSE 1 END, fe.id DESC
+				) AS rn
+			FROM file_entries fe
+			JOIN commits c ON fe.commit_id = c.id
+			WHERE fe.session_id IN (?, 'base')
+		)
+		SELECT COUNT(*) FROM latest WHERE rn = 1 AND op = 'write'`, sessionID, sessionID).Scan(&s.FileCount); err != nil {
+		return Stats{}, err
+	}
+	if err := e.reader.QueryRow(`
+		SELECT COUNT(*) FROM commits
+		WHERE session_id IN (?, 'base')`, sessionID).Scan(&s.CommitCount); err != nil {
+		return Stats{}, err
+	}
+	if err := e.reader.QueryRow(`
+		SELECT COUNT(*) FROM action_logs
+		WHERE session_id IN (?, 'base')`, sessionID).Scan(&s.ActionCount); err != nil {
+		return Stats{}, err
+	}
+	return s, nil
+}
+
+var (
+	ErrClosed      = errors.New("engine closed")
+	ErrNotFound    = errors.New("not found")
+	ErrPathInvalid = errors.New("invalid path")
+)
+
+// prefixUpperBound returns the smallest string greater than all strings with the given prefix.
+// Used to replace LIKE prefix queries with range scans for better index usage.
+func prefixUpperBound(s string) string {
+	if s == "" {
+		return "\xff"
+	}
+	b := []byte(s)
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] != 0xff {
+			b[i]++
+			return string(b[:i+1])
+		}
+	}
+	return s + "\x00"
+}
+
+func (e *Engine) beginRead() error {
+	e.lifeMu.RLock()
+	if e.closed {
+		e.lifeMu.RUnlock()
+		return ErrClosed
+	}
+	return nil
+}
+
+func (e *Engine) endRead() {
+	e.lifeMu.RUnlock()
+}
+
+func (e *Engine) beginWrite() error {
+	e.lifeMu.RLock()
+	if e.closed {
+		e.lifeMu.RUnlock()
+		return ErrClosed
+	}
+	e.writeMu.Lock()
+	return nil
+}
+
+func (e *Engine) endWrite() {
+	e.writeMu.Unlock()
+	e.lifeMu.RUnlock()
+}

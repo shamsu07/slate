@@ -1,0 +1,388 @@
+package api
+
+import (
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/shxms/slate/internal/provider"
+	"github.com/shxms/slate/internal/provider/memory"
+	"github.com/shxms/slate/internal/state"
+	"github.com/shxms/slate/internal/vfs"
+	"github.com/shxms/slate/pkg/config"
+)
+
+func newTestHandler(t *testing.T) (*Handler, *state.Engine) {
+	t.Helper()
+	return newTestHandlerWithConfig(t, config.DefaultConfig())
+}
+
+func newTestHandlerWithConfig(t *testing.T, cfg config.Config) (*Handler, *state.Engine) {
+	t.Helper()
+	e, err := state.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+	t.Cleanup(func() { e.Close() })
+
+	mem := memory.New(e)
+	providers := map[string]provider.Provider{
+		mem.Prefix(): mem,
+	}
+	v := vfs.New(e, "base", providers)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := NewWithDependencies(v, e, cfg, nil, logger)
+	return h, e
+}
+
+func doReq(t *testing.T, h *Handler, method, path string, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	var bodyReader io.Reader
+	if body != "" {
+		bodyReader = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, path, bodyReader)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w
+}
+
+func decodeJSON(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &m); err != nil {
+		t.Fatalf("decode JSON %q: %v", w.Body.String(), err)
+	}
+	return m
+}
+
+func TestAPIHealth(t *testing.T) {
+	h, _ := newTestHandler(t)
+	w := doReq(t, h, "GET", "/_api/v1/health", "")
+	if w.Code != 200 {
+		t.Fatalf("status %d", w.Code)
+	}
+	m := decodeJSON(t, w)
+	if m["status"] != "ok" {
+		t.Fatalf("got status %v", m["status"])
+	}
+	actions := m["actions"].([]any)
+	if len(actions) != 4 {
+		t.Fatalf("expected 4 actions, got %d", len(actions))
+	}
+	if m["http_enabled"] != false {
+		t.Fatalf("expected http_enabled false, got %v", m["http_enabled"])
+	}
+	if m["history_depth_limit"].(float64) != float64(vfs.HistoryDepthLimit()) {
+		t.Fatalf("unexpected history depth limit: %v", m["history_depth_limit"])
+	}
+	if m["schema_version"].(float64) != float64(state.SchemaVersion()) {
+		t.Fatalf("unexpected schema version: %v", m["schema_version"])
+	}
+}
+
+func TestAPIStats(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/test.md", "hello")
+	w := doReq(t, h, "GET", "/_api/v1/stats", "")
+	if w.Code != 200 {
+		t.Fatalf("status %d", w.Code)
+	}
+	m := decodeJSON(t, w)
+	if m["file_count"].(float64) < 1 {
+		t.Fatalf("expected file_count >= 1, got %v", m["file_count"])
+	}
+	if m["commit_count"].(float64) < 1 {
+		t.Fatalf("expected commit_count >= 1, got %v", m["commit_count"])
+	}
+	if _, ok := m["action_count"]; !ok {
+		t.Fatal("expected action_count in stats")
+	}
+}
+
+func TestAPIPutGetFile(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	w := doReq(t, h, "PUT", "/_api/v1/files/mem/test.md", "hello world")
+	if w.Code != 200 {
+		t.Fatalf("PUT status %d: %s", w.Code, w.Body.String())
+	}
+
+	w = doReq(t, h, "GET", "/_api/v1/files/mem/test.md", "")
+	if w.Code != 200 {
+		t.Fatalf("GET status %d", w.Code)
+	}
+	if w.Body.String() != "hello world" {
+		t.Fatalf("got %q, want %q", w.Body.String(), "hello world")
+	}
+}
+
+func TestAPIPutFileTooLarge(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	body := strings.Repeat("a", maxFileBodyBytes+1)
+	w := doReq(t, h, "PUT", "/_api/v1/files/mem/large.md", body)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413, got %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["error"] != "body_too_large" {
+		t.Fatalf("unexpected error code: %v", m["error"])
+	}
+}
+
+func TestAPIDeleteFile(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/del.md", "data")
+
+	w := doReq(t, h, "DELETE", "/_api/v1/files/mem/del.md", "")
+	if w.Code != 200 {
+		t.Fatalf("DELETE status %d", w.Code)
+	}
+
+	w = doReq(t, h, "GET", "/_api/v1/files/mem/del.md", "")
+	if w.Code != 404 {
+		t.Fatalf("expected 404 after delete, got %d", w.Code)
+	}
+}
+
+func TestAPIStat(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/info.md", "hello")
+
+	w := doReq(t, h, "GET", "/_api/v1/stat/mem/info.md", "")
+	if w.Code != 200 {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["size"].(float64) != 5 {
+		t.Fatalf("expected size 5, got %v", m["size"])
+	}
+	if m["commit_id"] == "" {
+		t.Fatal("expected non-empty commit_id")
+	}
+}
+
+func TestAPIList(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/a.md", "a")
+	doReq(t, h, "PUT", "/_api/v1/files/mem/b.md", "b")
+
+	w := doReq(t, h, "GET", "/_api/v1/ls/mem", "")
+	if w.Code != 200 {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	entries := m["entries"].([]any)
+	if len(entries) < 2 {
+		t.Fatalf("expected at least 2 entries, got %d", len(entries))
+	}
+}
+
+func TestAPIHistory(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/h.md", "v1")
+	doReq(t, h, "PUT", "/_api/v1/files/mem/h.md", "v2")
+	doReq(t, h, "PUT", "/_api/v1/files/mem/h.md", "v3")
+
+	w := doReq(t, h, "GET", "/_api/v1/history/mem/h.md?limit=10", "")
+	if w.Code != 200 {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	commits := m["commits"].([]any)
+	if len(commits) != 3 {
+		t.Fatalf("expected 3 commits, got %d", len(commits))
+	}
+}
+
+func TestAPIVersion(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/v.md", "v1")
+	doReq(t, h, "PUT", "/_api/v1/files/mem/v.md", "v2")
+
+	w := doReq(t, h, "GET", "/_api/v1/history/mem/v.md", "")
+	m := decodeJSON(t, w)
+	commits := m["commits"].([]any)
+	firstCommit := commits[len(commits)-1].(map[string]any)["ID"].(string)
+
+	w = doReq(t, h, "GET", "/_api/v1/version/mem/v.md?commit="+firstCommit, "")
+	if w.Code != 200 {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	if w.Body.String() != "v1" {
+		t.Fatalf("got %q, want %q", w.Body.String(), "v1")
+	}
+}
+
+func TestAPIActionWriteRead(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	w := doReq(t, h, "POST", "/_api/v1/actions/write", `{"path":"/mem/action.md","content":"hello from action"}`)
+	if w.Code != 200 {
+		t.Fatalf("write action status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["bytes"].(float64) != 17 {
+		t.Fatalf("expected 17 bytes, got %v", m["bytes"])
+	}
+
+	w = doReq(t, h, "POST", "/_api/v1/actions/read", `{"path":"/mem/action.md"}`)
+	if w.Code != 200 {
+		t.Fatalf("read action status %d: %s", w.Code, w.Body.String())
+	}
+	m = decodeJSON(t, w)
+	if m["content"] != "hello from action" {
+		t.Fatalf("unexpected content: %v", m["content"])
+	}
+}
+
+func TestAPIActionExec(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	w := doReq(t, h, "POST", "/_api/v1/actions/exec", `{"command":"go","args":["env","GOOS"]}`)
+	if w.Code != 200 {
+		t.Fatalf("exec action status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["exit_code"].(float64) != 0 {
+		t.Fatalf("expected exit_code 0, got %v", m["exit_code"])
+	}
+	stdout := strings.TrimSpace(m["stdout"].(string))
+	if stdout == "" {
+		t.Fatal("expected stdout from go env GOOS")
+	}
+}
+
+func TestAPIActionHTTPDisabledByDefault(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	w := doReq(t, h, "POST", "/_api/v1/actions/http", `{"method":"GET","url":"https://example.com"}`)
+	if w.Code != 403 {
+		t.Fatalf("expected 403, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestAPIActionHTTPEnabled(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("ok from test server"))
+	}))
+	defer server.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.AllowHTTPActions = true
+	h, _ := newTestHandlerWithConfig(t, cfg)
+
+	w := doReq(t, h, "POST", "/_api/v1/actions/http", `{"method":"GET","url":"`+server.URL+`"}`)
+	if w.Code != 200 {
+		t.Fatalf("http action status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["status_code"].(float64) != 200 {
+		t.Fatalf("expected 200, got %v", m["status_code"])
+	}
+	if m["body"] != "ok from test server" {
+		t.Fatalf("unexpected body: %v", m["body"])
+	}
+}
+
+func TestAPIAuditAndActionLogs(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/audit.md", "hello")
+	doReq(t, h, "POST", "/_api/v1/actions/read", `{"path":"/mem/audit.md"}`)
+
+	w := doReq(t, h, "GET", "/_api/v1/actions/logs", "")
+	if w.Code != 200 {
+		t.Fatalf("actions/logs status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	actions := m["actions"].([]any)
+	if len(actions) < 1 {
+		t.Fatal("expected at least one action log entry")
+	}
+
+	w = doReq(t, h, "GET", "/_api/v1/audit", "")
+	if w.Code != 200 {
+		t.Fatalf("audit status %d: %s", w.Code, w.Body.String())
+	}
+	m = decodeJSON(t, w)
+	events := m["events"].([]any)
+	if len(events) < 2 {
+		t.Fatalf("expected at least 2 audit events, got %d", len(events))
+	}
+}
+
+func TestAPINotFound(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	w := doReq(t, h, "GET", "/_api/v1/files/mem/nonexistent.md", "")
+	if w.Code != 404 {
+		t.Fatalf("expected 404, got %d", w.Code)
+	}
+	m := decodeJSON(t, w)
+	if m["error"] != "not_found" {
+		t.Fatalf("expected not_found, got %v", m["error"])
+	}
+	if m["path"] != "/mem/nonexistent.md" {
+		t.Fatalf("expected path in response, got %v", m["path"])
+	}
+}
+
+func TestAPIInvalidPathErrorShape(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	w := doReq(t, h, "POST", "/_api/v1/actions/read", `{"path":"/mem/../bad.md"}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", w.Code)
+	}
+	m := decodeJSON(t, w)
+	if m["error"] != "invalid_path" {
+		t.Fatalf("expected invalid_path, got %v", m["error"])
+	}
+}
+
+func TestAPIVersionMissingCommit(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	w := doReq(t, h, "GET", "/_api/v1/version/mem/test.md", "")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", w.Code)
+	}
+	m := decodeJSON(t, w)
+	if m["error"] != "missing_parameter" {
+		t.Fatalf("expected missing_parameter, got %v", m["error"])
+	}
+	if m["parameter"] != "commit" {
+		t.Fatalf("expected parameter=commit, got %v", m["parameter"])
+	}
+}
+
+func TestAPILimitIsCapped(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	for i := range 10 {
+		doReq(t, h, "PUT", "/_api/v1/files/mem/cap.md", strings.Repeat("a", i+1))
+	}
+
+	w := doReq(t, h, "GET", "/_api/v1/history/mem/cap.md?limit=999999", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+	m := decodeJSON(t, w)
+	commits := m["commits"].([]any)
+	if len(commits) != 10 {
+		t.Fatalf("expected 10 commits, got %d", len(commits))
+	}
+}
