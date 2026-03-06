@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -26,6 +27,7 @@ type Transport struct {
 	cfg    config.Config
 	addr   string
 	server *http.Server
+	logger *slog.Logger
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -39,6 +41,7 @@ func New(v *vfs.VFS, e *state.Engine, cfg config.Config, addr string) *Transport
 		cfg:    cfg,
 		addr:   addr,
 		ready:  make(chan string, 1),
+		logger: slog.Default(),
 	}
 }
 
@@ -54,12 +57,12 @@ func (t *Transport) Serve(ctx context.Context) error {
 		LockSystem: webdav.NewMemLS(),
 		Logger: func(r *http.Request, err error) {
 			if err != nil {
-				fmt.Printf("WebDAV %s %s: %v\n", r.Method, r.URL.Path, err)
+				t.logger.Error("webdav request error", "method", r.Method, "path", r.URL.Path, "error", err)
 			}
 		},
 	}
 
-	apiHandler := api.NewWithConfig(t.vfs, t.engine, t.cfg)
+	apiHandler := api.NewWithDependencies(t.vfs, t.engine, t.cfg, nil, t.logger)
 	mux := http.NewServeMux()
 	mux.Handle("/_api/", apiHandler)
 	mux.Handle("/", wdHandler)
@@ -92,6 +95,7 @@ func (t *Transport) Serve(ctx context.Context) error {
 		t.Stop()
 	}()
 
+	t.logger.Info("webdav listening", "addr", listenAddr)
 	fmt.Printf("WebDAV server listening on http://%s\n", listenAddr)
 	if err := t.server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -101,6 +105,7 @@ func (t *Transport) Serve(ctx context.Context) error {
 
 func (t *Transport) Stop() error {
 	if t.server != nil {
+		t.logger.Info("webdav shutdown requested")
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		return t.server.Shutdown(ctx)

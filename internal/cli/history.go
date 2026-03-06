@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 
 	"github.com/shxms/slate/internal/state"
@@ -9,6 +10,7 @@ import (
 )
 
 var historyLimit int
+var historyJSON bool
 
 var historyCmd = &cobra.Command{
 	Use:   "history [path]",
@@ -36,6 +38,10 @@ var historyCmd = &cobra.Command{
 			return nil
 		}
 
+		if historyJSON {
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"commits": commits})
+		}
+
 		for _, c := range commits {
 			fmt.Fprintf(cmd.OutOrStdout(), "%s %s %s %s\n", c.ID[:12], c.Timestamp, c.Op, c.Path)
 		}
@@ -45,4 +51,5 @@ var historyCmd = &cobra.Command{
 
 func init() {
 	historyCmd.Flags().IntVarP(&historyLimit, "limit", "n", 20, "max entries to show")
+	historyCmd.Flags().BoolVar(&historyJSON, "json", false, "print machine-readable JSON history with full commit IDs")
 }

@@ -61,7 +61,12 @@ func decodeJSON(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
 }
 
 func TestAPIHealth(t *testing.T) {
-	h, _ := newTestHandler(t)
+	cfg := config.DefaultConfig()
+	cfg.ActionPolicy = config.ActionPolicy{
+		AllowedExecCommands: []string{"go"},
+		MaxExecTimeoutMS:    1000,
+	}
+	h, _ := newTestHandlerWithConfig(t, cfg)
 	w := doReq(t, h, "GET", "/_api/v1/health", "")
 	if w.Code != 200 {
 		t.Fatalf("status %d", w.Code)
@@ -82,6 +87,83 @@ func TestAPIHealth(t *testing.T) {
 	}
 	if m["schema_version"].(float64) != float64(state.SchemaVersion()) {
 		t.Fatalf("unexpected schema version: %v", m["schema_version"])
+	}
+	if m["discovery_path"] != "/_api/v1" {
+		t.Fatalf("unexpected discovery_path: %v", m["discovery_path"])
+	}
+	if m["pid"].(float64) <= 0 {
+		t.Fatalf("expected positive pid, got %v", m["pid"])
+	}
+	policy := m["action_policy"].(map[string]any)
+	allowed := policy["allowed_exec_commands"].([]any)
+	if len(allowed) != 1 || allowed[0] != "go" {
+		t.Fatalf("unexpected action policy commands: %v", allowed)
+	}
+}
+
+func TestAPIDiscovery(t *testing.T) {
+	h, _ := newTestHandler(t)
+	w := doReq(t, h, "GET", "/_api/v1", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["api_prefix"] != "/_api/v1" {
+		t.Fatalf("unexpected api_prefix: %v", m["api_prefix"])
+	}
+
+	actionsRoot := m["actions"].(map[string]any)
+	if actionsRoot["path"] != "/_api/v1/actions" {
+		t.Fatalf("unexpected actions path: %v", actionsRoot["path"])
+	}
+	items := actionsRoot["items"].(map[string]any)
+	execContract := items["exec"].(map[string]any)
+	request := execContract["request"].(map[string]any)
+	required := request["required"].([]any)
+	if len(required) != 1 || required[0] != "command" {
+		t.Fatalf("unexpected exec required fields: %v", required)
+	}
+	fields := request["fields"].(map[string]any)
+	if _, ok := fields["env"]; !ok {
+		t.Fatal("expected env field in exec request contract")
+	}
+	response := execContract["response"].(map[string]any)
+	if _, ok := response["stderr"]; !ok {
+		t.Fatal("expected stderr in exec response contract")
+	}
+
+	audit := m["audit"].(map[string]any)
+	combined := audit["combined"].(map[string]any)
+	if combined["path"] != "/_api/v1/audit" {
+		t.Fatalf("unexpected combined audit path: %v", combined["path"])
+	}
+	actionsAudit := audit["actions"].(map[string]any)
+	if actionsAudit["path"] != "/_api/v1/actions/logs" {
+		t.Fatalf("unexpected actions audit path: %v", actionsAudit["path"])
+	}
+	files := m["files"].(map[string]any)
+	restore := files["restore"].(map[string]any)
+	if restore["path"] != "/_api/v1/restore/{path...}" {
+		t.Fatalf("unexpected restore path: %v", restore["path"])
+	}
+}
+
+func TestAPIActionDiscovery(t *testing.T) {
+	h, _ := newTestHandler(t)
+	w := doReq(t, h, "GET", "/_api/v1/actions", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	actions := m["actions"].(map[string]any)
+	if len(actions) != 4 {
+		t.Fatalf("expected 4 actions, got %d", len(actions))
+	}
+	httpContract := actions["http"].(map[string]any)
+	request := httpContract["request"].(map[string]any)
+	optional := request["optional"].([]any)
+	if len(optional) == 0 {
+		t.Fatal("expected optional fields in http contract")
 	}
 }
 
@@ -225,6 +307,74 @@ func TestAPIVersion(t *testing.T) {
 	}
 }
 
+func TestAPIRestoreByHead(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/r.md", "v1")
+	doReq(t, h, "PUT", "/_api/v1/files/mem/r.md", "v2")
+
+	w := doReq(t, h, "POST", "/_api/v1/restore/mem/r.md", `{"head":1}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("restore status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["bytes"].(float64) != 2 {
+		t.Fatalf("expected 2 bytes restored, got %v", m["bytes"])
+	}
+
+	w = doReq(t, h, "GET", "/_api/v1/files/mem/r.md", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("get status %d: %s", w.Code, w.Body.String())
+	}
+	if w.Body.String() != "v1" {
+		t.Fatalf("got %q, want %q", w.Body.String(), "v1")
+	}
+}
+
+func TestAPIRestoreByCommit(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/r-commit.md", "v1")
+	doReq(t, h, "PUT", "/_api/v1/files/mem/r-commit.md", "v2")
+
+	w := doReq(t, h, "GET", "/_api/v1/history/mem/r-commit.md", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("history status %d: %s", w.Code, w.Body.String())
+	}
+	history := decodeJSON(t, w)
+	commits := history["commits"].([]any)
+	if len(commits) < 2 {
+		t.Fatalf("expected at least 2 commits, got %d", len(commits))
+	}
+	sourceCommit := commits[1].(map[string]any)["ID"].(string)
+
+	w = doReq(t, h, "POST", "/_api/v1/restore/mem/r-commit.md", `{"commit":"`+sourceCommit+`"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("restore-by-commit status %d: %s", w.Code, w.Body.String())
+	}
+
+	w = doReq(t, h, "GET", "/_api/v1/files/mem/r-commit.md", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("get status %d: %s", w.Code, w.Body.String())
+	}
+	if w.Body.String() != "v1" {
+		t.Fatalf("got %q, want %q", w.Body.String(), "v1")
+	}
+}
+
+func TestAPIRestoreRequiresOneSelector(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	w := doReq(t, h, "POST", "/_api/v1/restore/mem/r.md", `{}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["error"] != "invalid_request" {
+		t.Fatalf("expected invalid_request, got %v", m["error"])
+	}
+}
+
 func TestAPIActionWriteRead(t *testing.T) {
 	h, _ := newTestHandler(t)
 
@@ -261,6 +411,23 @@ func TestAPIActionExec(t *testing.T) {
 	stdout := strings.TrimSpace(m["stdout"].(string))
 	if stdout == "" {
 		t.Fatal("expected stdout from go env GOOS")
+	}
+}
+
+func TestAPIActionExecDeniedByPolicy(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.ActionPolicy = config.ActionPolicy{
+		AllowedExecCommands: []string{"git"},
+	}
+	h, _ := newTestHandlerWithConfig(t, cfg)
+
+	w := doReq(t, h, "POST", "/_api/v1/actions/exec", `{"command":"go","args":["env","GOOS"],"cwd":"."}`)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403, got %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["error"] != "denied" {
+		t.Fatalf("expected denied error, got %v", m["error"])
 	}
 }
 

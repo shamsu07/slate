@@ -304,8 +304,14 @@ func (v *VFS) listHistory(ref *historyRef) ([]state.DirEntry, error) {
 		return entries, nil
 	}
 	// Under HEAD~N, list provider prefixes
-	var entries []state.DirEntry
+	providerNames := make([]string, 0, len(v.providers))
 	for prefix := range v.providers {
+		providerNames = append(providerNames, prefix)
+	}
+	sort.Strings(providerNames)
+
+	entries := make([]state.DirEntry, 0, len(providerNames))
+	for _, prefix := range providerNames {
 		entries = append(entries, state.DirEntry{Name: prefix, IsDir: true})
 	}
 	return entries, nil

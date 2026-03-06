@@ -2,9 +2,10 @@ package config
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/shxms/slate/internal/fileutil"
 )
 
 var Version = "dev"
@@ -18,10 +19,18 @@ const (
 )
 
 type Config struct {
-	SlateDir         string `json:"slate_dir"`
-	MountPoint       string `json:"mount_point"`
-	WebDAVPort       int    `json:"webdav_port"`
-	AllowHTTPActions bool   `json:"allow_http_actions,omitempty"`
+	SlateDir         string       `json:"slate_dir"`
+	MountPoint       string       `json:"mount_point"`
+	WebDAVPort       int          `json:"webdav_port"`
+	AllowHTTPActions bool         `json:"allow_http_actions,omitempty"`
+	ActionPolicy     ActionPolicy `json:"action_policy,omitempty"`
+}
+
+type ActionPolicy struct {
+	AllowedExecCommands []string `json:"allowed_exec_commands,omitempty"`
+	AllowedExecRoots    []string `json:"allowed_exec_roots,omitempty"`
+	MaxExecTimeoutMS    int      `json:"max_exec_timeout_ms,omitempty"`
+	MaxHTTPTimeoutMS    int      `json:"max_http_timeout_ms,omitempty"`
 }
 
 func DefaultSlateDir() string {
@@ -88,41 +97,5 @@ func (c Config) Save() error {
 	if err != nil {
 		return err
 	}
-	return writePrivateFile(c.ConfigPath(), data)
-}
-
-func writePrivateFile(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-
-	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmp.Chmod(0600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("rename temp config: %w", err)
-	}
-	cleanup = false
-	return nil
+	return fileutil.WritePrivateFile(c.ConfigPath(), data)
 }

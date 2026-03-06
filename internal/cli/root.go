@@ -19,6 +19,7 @@ func init() {
 	rootCmd.AddCommand(daemonCmd)
 	rootCmd.AddCommand(statusCmd)
 	rootCmd.AddCommand(historyCmd)
+	rootCmd.AddCommand(restoreCmd)
 	rootCmd.AddCommand(lsCmd)
 	rootCmd.AddCommand(readCmd)
 	rootCmd.AddCommand(writeCmd)

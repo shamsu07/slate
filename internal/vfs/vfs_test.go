@@ -8,6 +8,32 @@ import (
 	"github.com/shxms/slate/internal/state"
 )
 
+type stubProvider struct {
+	prefix string
+}
+
+func (p stubProvider) Prefix() string { return p.prefix }
+
+func (p stubProvider) Stat(sessionID, relPath string) (*state.FileMeta, error) {
+	return nil, state.ErrNotFound
+}
+
+func (p stubProvider) List(sessionID, dirPath string) ([]state.DirEntry, error) {
+	return nil, state.ErrNotFound
+}
+
+func (p stubProvider) Read(sessionID, relPath string) ([]byte, error) {
+	return nil, state.ErrNotFound
+}
+
+func (p stubProvider) Write(sessionID, relPath string, data []byte) (state.CommitID, error) {
+	return "", state.ErrNotFound
+}
+
+func (p stubProvider) Delete(sessionID, relPath string) (state.CommitID, error) {
+	return "", state.ErrNotFound
+}
+
 func newTestVFS(t *testing.T) *VFS {
 	t.Helper()
 	e, err := state.Open(":memory:")
@@ -181,6 +207,33 @@ func TestVFSHistoryList(t *testing.T) {
 	}
 	if entries[0].Name != "HEAD~1" {
 		t.Fatalf("first entry = %s, want HEAD~1", entries[0].Name)
+	}
+}
+
+func TestVFSHistoryProviderListIsSorted(t *testing.T) {
+	e, err := state.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+	t.Cleanup(func() { _ = e.Close() })
+
+	mem := memory.New(e)
+	providers := map[string]provider.Provider{
+		"zeta":       stubProvider{prefix: "zeta"},
+		mem.Prefix(): mem,
+		"alpha":      stubProvider{prefix: "alpha"},
+	}
+	v := New(e, "base", providers)
+
+	entries, err := v.List("/.history/HEAD~1")
+	if err != nil {
+		t.Fatalf("list history providers: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("got %d entries, want 3", len(entries))
+	}
+	if entries[0].Name != "alpha" || entries[1].Name != "mem" || entries[2].Name != "zeta" {
+		t.Fatalf("unexpected provider order: %+v", entries)
 	}
 }
 

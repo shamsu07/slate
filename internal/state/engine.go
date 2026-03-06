@@ -336,6 +336,18 @@ func (e *Engine) ReadAt(sessionID, path string, commitID CommitID) ([]byte, erro
 	return content, nil
 }
 
+func (e *Engine) Restore(sessionID, path string, commitID CommitID) (CommitID, int, error) {
+	data, err := e.ReadAt(sessionID, path, commitID)
+	if err != nil {
+		return "", 0, err
+	}
+	restoredID, err := e.Write(sessionID, path, data)
+	if err != nil {
+		return "", 0, err
+	}
+	return restoredID, len(data), nil
+}
+
 func (e *Engine) HeadMinusNForPath(sessionID, path string, n int) (CommitID, error) {
 	if err := e.beginRead(); err != nil {
 		return "", err

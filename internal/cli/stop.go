@@ -33,14 +33,14 @@ var stopCmd = &cobra.Command{
 		pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
 		if err != nil {
 			fmt.Fprintln(cmd.OutOrStdout(), "Invalid PID file, cleaning up")
-			os.Remove(cfg.PIDPath())
+			_ = cleanupRuntimeFiles(cfg)
 			return nil
 		}
 
 		proc, err := os.FindProcess(pid)
 		if err != nil || proc.Signal(syscall.Signal(0)) != nil {
 			fmt.Fprintln(cmd.OutOrStdout(), "Slate daemon is not running (stale PID file)")
-			os.Remove(cfg.PIDPath())
+			_ = cleanupRuntimeFiles(cfg)
 			return nil
 		}
 
@@ -54,8 +54,7 @@ var stopCmd = &cobra.Command{
 			time.Sleep(100 * time.Millisecond)
 			if proc.Signal(syscall.Signal(0)) != nil {
 				fmt.Fprintf(cmd.OutOrStdout(), "Slate daemon stopped (PID %d)\n", pid)
-				// Clean up PID file if still present
-				_ = os.Remove(cfg.PIDPath())
+				_ = cleanupRuntimeFiles(cfg)
 				return nil
 			}
 		}
@@ -68,7 +67,7 @@ var stopCmd = &cobra.Command{
 			time.Sleep(100 * time.Millisecond)
 			if proc.Signal(syscall.Signal(0)) != nil {
 				fmt.Fprintf(cmd.OutOrStdout(), "Slate daemon killed (PID %d)\n", pid)
-				_ = os.Remove(cfg.PIDPath())
+				_ = cleanupRuntimeFiles(cfg)
 				return nil
 			}
 		}

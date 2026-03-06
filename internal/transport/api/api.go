@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strconv"
 	"time"
 
@@ -28,6 +29,11 @@ type Handler struct {
 	logger  *slog.Logger
 	mux     *http.ServeMux
 	handler http.Handler
+}
+
+type restoreRequest struct {
+	Commit string `json:"commit,omitempty"`
+	Head   int    `json:"head,omitempty"`
 }
 
 func New(v *vfs.VFS, e *state.Engine) *Handler {
@@ -63,10 +69,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) registerRoutes() {
+	h.mux.HandleFunc("GET /_api/v1", h.handleDiscovery)
 	h.mux.HandleFunc("GET /_api/v1/health", h.handleHealth)
 	h.mux.HandleFunc("GET /_api/v1/stats", h.handleStats)
 	h.mux.HandleFunc("GET /_api/v1/audit", h.handleAudit)
 	h.mux.HandleFunc("GET /_api/v1/actions/logs", h.handleActionLogs)
+	h.mux.HandleFunc("GET /_api/v1/actions", h.handleActionDiscovery)
 
 	h.mux.HandleFunc("POST /_api/v1/actions/exec", h.handleActionExec)
 	h.mux.HandleFunc("POST /_api/v1/actions/http", h.handleActionHTTP)
@@ -82,6 +90,7 @@ func (h *Handler) registerRoutes() {
 
 	h.mux.HandleFunc("GET /_api/v1/history/{path...}", h.handleHistory)
 	h.mux.HandleFunc("GET /_api/v1/version/{path...}", h.handleVersion)
+	h.mux.HandleFunc("POST /_api/v1/restore/{path...}", h.handleRestore)
 }
 
 func (h *Handler) withMiddleware(next http.Handler) http.Handler {
@@ -116,19 +125,111 @@ func (h *Handler) accessLogMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func (h *Handler) handleDiscovery(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":      "ok",
+		"version":     config.Version,
+		"api_prefix":  "/_api/v1",
+		"health_path": "/_api/v1/health",
+		"actions": map[string]any{
+			"path":        "/_api/v1/actions",
+			"description": "Built-in action contracts and request or response fields",
+			"items":       actionContracts(),
+		},
+		"files": map[string]any{
+			"read": map[string]any{
+				"method":      http.MethodGet,
+				"path":        "/_api/v1/files/{path...}",
+				"description": "Read a file from the Slate workspace",
+			},
+			"write": map[string]any{
+				"method":      http.MethodPut,
+				"path":        "/_api/v1/files/{path...}",
+				"description": "Write a file into the Slate workspace",
+			},
+			"delete": map[string]any{
+				"method":      http.MethodDelete,
+				"path":        "/_api/v1/files/{path...}",
+				"description": "Delete a file from the Slate workspace",
+			},
+			"list": map[string]any{
+				"method":      http.MethodGet,
+				"path":        "/_api/v1/ls/{path...}",
+				"description": "List directory entries",
+			},
+			"stat": map[string]any{
+				"method":      http.MethodGet,
+				"path":        "/_api/v1/stat/{path...}",
+				"description": "Get file metadata including commit id",
+			},
+			"history": map[string]any{
+				"method":      http.MethodGet,
+				"path":        "/_api/v1/history/{path...}",
+				"description": "Get commit history for one path",
+				"query": map[string]any{
+					"limit": "optional integer, capped by query_limit_max",
+				},
+			},
+			"version": map[string]any{
+				"method":      http.MethodGet,
+				"path":        "/_api/v1/version/{path...}",
+				"description": "Read a file at a specific commit id",
+				"query": map[string]any{
+					"commit": "required string commit id",
+				},
+			},
+			"restore": map[string]any{
+				"method":      http.MethodPost,
+				"path":        "/_api/v1/restore/{path...}",
+				"description": "Restore the current file from a previous version and write a new commit",
+				"request": map[string]any{
+					"one_of": []string{"commit", "head"},
+					"fields": map[string]any{
+						"commit": "string commit id to restore from",
+						"head":   "integer history offset meaning HEAD~N",
+					},
+				},
+			},
+		},
+		"audit": map[string]any{
+			"combined": map[string]any{
+				"method":      http.MethodGet,
+				"path":        "/_api/v1/audit",
+				"description": "Combined file and action audit events",
+				"query": map[string]any{
+					"limit": "optional integer, capped by query_limit_max",
+				},
+			},
+			"actions": map[string]any{
+				"method":      http.MethodGet,
+				"path":        "/_api/v1/actions/logs",
+				"description": "Action execution log with input and output summaries",
+				"query": map[string]any{
+					"limit": "optional integer, capped by query_limit_max",
+				},
+			},
+		},
+	})
+}
+
 func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":              "ok",
 		"version":             config.Version,
 		"actions":             []string{"exec", "http", "read", "write"},
 		"http_enabled":        h.cfg.AllowHTTPActions,
+		"action_policy":       h.cfg.ActionPolicy,
 		"history_depth_limit": vfs.HistoryDepthLimit(),
 		"query_limit_max":     maxQueryLimit,
 		"schema_version":      state.SchemaVersion(),
 		"workspace_root":      h.cfg.MountPoint,
 		"slate_dir":           h.cfg.SlateDir,
+		"db_path":             h.cfg.DBPath(),
+		"config_path":         h.cfg.ConfigPath(),
+		"pid":                 os.Getpid(),
 		"session":             h.vfs.SessionID(),
 		"api_prefix":          "/_api/v1",
+		"discovery_path":      "/_api/v1",
 	})
 }
 
@@ -161,6 +262,12 @@ func (h *Handler) handleActionLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"actions": logs})
+}
+
+func (h *Handler) handleActionDiscovery(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"actions": actionContracts(),
+	})
 }
 
 func (h *Handler) handleActionExec(w http.ResponseWriter, r *http.Request) {
@@ -324,6 +431,39 @@ func (h *Handler) handleVersion(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
+func (h *Handler) handleRestore(w http.ResponseWriter, r *http.Request) {
+	path := "/" + r.PathValue("path")
+	var req restoreRequest
+	if err := action.ReadJSON(r.Body, &req); err != nil {
+		writeActionError(w, err, map[string]any{"path": path, "action": "restore"})
+		return
+	}
+	if (req.Commit == "" && req.Head <= 0) || (req.Commit != "" && req.Head > 0) {
+		writeErrorPayload(w, http.StatusBadRequest, "invalid_request", "provide exactly one of commit or head", map[string]any{
+			"path": path,
+		})
+		return
+	}
+
+	sourceCommit, err := resolveRestoreCommit(h.engine, h.vfs.SessionID(), path, req.Commit, req.Head)
+	if err != nil {
+		writePathError(w, err, path)
+		return
+	}
+
+	restoredCommit, bytes, err := h.engine.Restore(h.vfs.SessionID(), path, sourceCommit)
+	if err != nil {
+		writePathError(w, err, path)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":            path,
+		"source_commit":   sourceCommit,
+		"restored_commit": restoredCommit,
+		"bytes":           bytes,
+	})
+}
+
 func parseLimit(r *http.Request, fallback int) int {
 	limit := fallback
 	if s := r.URL.Query().Get("limit"); s != "" {
@@ -396,4 +536,101 @@ func (r *responseRecorder) Write(p []byte) (int, error) {
 	n, err := r.ResponseWriter.Write(p)
 	r.bytes += n
 	return n, err
+}
+
+func actionContracts() map[string]any {
+	return map[string]any{
+		"exec": map[string]any{
+			"method":      http.MethodPost,
+			"path":        "/_api/v1/actions/exec",
+			"description": "Run one local command without a shell",
+			"request": map[string]any{
+				"required": []string{"command"},
+				"optional": []string{"args", "cwd", "env", "timeout_ms"},
+				"fields": map[string]any{
+					"command":    "string executable name or path",
+					"args":       "string[] command arguments",
+					"cwd":        "string working directory",
+					"env":        "object<string,string> extra environment variables",
+					"timeout_ms": "integer command timeout in milliseconds",
+				},
+			},
+			"response": map[string]any{
+				"command":     "string[] executed command and args",
+				"cwd":         "string working directory",
+				"exit_code":   "integer process exit code",
+				"stdout":      "string captured standard output",
+				"stderr":      "string captured standard error",
+				"duration_ms": "integer elapsed wall time in milliseconds",
+				"timed_out":   "boolean set when timeout is reached",
+				"truncated":   "boolean set when output exceeds capture limit",
+				"error":       "string runtime or timeout error text",
+			},
+		},
+		"http": map[string]any{
+			"method":      http.MethodPost,
+			"path":        "/_api/v1/actions/http",
+			"description": "Make one outbound HTTP request when allow_http_actions is enabled",
+			"request": map[string]any{
+				"required": []string{"url"},
+				"optional": []string{"method", "headers", "body", "timeout_ms"},
+				"fields": map[string]any{
+					"method":     "string HTTP method; default GET",
+					"url":        "string http or https URL",
+					"headers":    "object<string,string> request headers",
+					"body":       "string request body",
+					"timeout_ms": "integer request timeout in milliseconds",
+				},
+			},
+			"response": map[string]any{
+				"method":      "string effective HTTP method",
+				"url":         "string request URL",
+				"status_code": "integer HTTP status code",
+				"headers":     "object<string,string> flattened response headers",
+				"body":        "string response body",
+				"duration_ms": "integer elapsed wall time in milliseconds",
+				"truncated":   "boolean set when the body exceeds capture limit",
+				"error":       "string request or transport error text",
+			},
+		},
+		"read": map[string]any{
+			"method":      http.MethodPost,
+			"path":        "/_api/v1/actions/read",
+			"description": "Read one path through the action API",
+			"request": map[string]any{
+				"required": []string{"path"},
+				"fields": map[string]any{
+					"path": "string Slate path",
+				},
+			},
+			"response": map[string]any{
+				"path":    "string normalized Slate path",
+				"content": "string file content",
+				"size":    "integer content size in bytes",
+			},
+		},
+		"write": map[string]any{
+			"method":      http.MethodPost,
+			"path":        "/_api/v1/actions/write",
+			"description": "Write one path through the action API",
+			"request": map[string]any{
+				"required": []string{"path", "content"},
+				"fields": map[string]any{
+					"path":    "string Slate path",
+					"content": "string file content to write",
+				},
+			},
+			"response": map[string]any{
+				"path":  "string normalized Slate path",
+				"bytes": "integer content bytes written",
+			},
+		},
+	}
+}
+
+func resolveRestoreCommit(engine *state.Engine, sessionID, path, commit string, head int) (state.CommitID, error) {
+	if commit != "" {
+		return state.CommitID(commit), nil
+	}
+	return engine.HeadMinusNForPath(sessionID, path, head)
 }

@@ -137,24 +137,33 @@ type WriteResult struct {
 func (s *Service) Exec(req ExecRequest) (ExecResult, error) {
 	start := time.Now().UTC()
 	inputSummary := map[string]any{
-		"command":    req.Command,
-		"args":       req.Args,
-		"cwd":        req.Cwd,
-		"env_keys":   sortedKeys(req.Env),
-		"timeout_ms": normalizedTimeout(req.TimeoutMS).Milliseconds(),
+		"command":              req.Command,
+		"args":                 req.Args,
+		"cwd_requested":        req.Cwd,
+		"env_keys":             sortedKeys(req.Env),
+		"timeout_ms_requested": req.TimeoutMS,
 	}
 
-	if err := validateExecRequest(req); err != nil {
+	if err := validateExecRequest(req, s.cfg.ActionPolicy); err != nil {
 		s.recordAction("exec", req.Command, statusForError(err), inputSummary, nil, err.Error(), start, time.Now().UTC())
 		return ExecResult{}, err
 	}
 
-	timeout := normalizedTimeout(req.TimeoutMS)
+	effectiveCwd, err := effectiveExecCwd(req.Cwd)
+	if err != nil {
+		err = fmt.Errorf("%w: resolving cwd: %v", ErrInvalid, err)
+		s.recordAction("exec", req.Command, statusForError(err), inputSummary, nil, err.Error(), start, time.Now().UTC())
+		return ExecResult{}, err
+	}
+	inputSummary["cwd"] = effectiveCwd
+
+	timeout := execTimeout(req.TimeoutMS, s.cfg.ActionPolicy)
+	inputSummary["timeout_ms_effective"] = timeout.Milliseconds()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, req.Command, req.Args...)
-	cmd.Dir = req.Cwd
+	cmd.Dir = effectiveCwd
 	cmd.Env = buildExecEnv(req.Env)
 
 	stdout := &limitedBuffer{limit: maxActionOutputBytes}
@@ -164,7 +173,7 @@ func (s *Service) Exec(req ExecRequest) (ExecResult, error) {
 
 	result := ExecResult{
 		Command: append([]string{req.Command}, req.Args...),
-		Cwd:     req.Cwd,
+		Cwd:     effectiveCwd,
 	}
 
 	runErr := cmd.Run()
@@ -225,11 +234,11 @@ func (s *Service) HTTP(req HTTPRequest) (HTTPResult, error) {
 		method = http.MethodGet
 	}
 	inputSummary := map[string]any{
-		"method":     method,
-		"url":        req.URL,
-		"headers":    sanitizeHeaders(req.Headers),
-		"body":       truncateString(req.Body, maxAuditJSONBytes),
-		"timeout_ms": normalizedTimeout(req.TimeoutMS).Milliseconds(),
+		"method":               method,
+		"url":                  req.URL,
+		"headers":              sanitizeHeaders(req.Headers),
+		"body":                 truncateString(req.Body, maxAuditJSONBytes),
+		"timeout_ms_requested": req.TimeoutMS,
 	}
 
 	if !s.cfg.AllowHTTPActions {
@@ -242,7 +251,8 @@ func (s *Service) HTTP(req HTTPRequest) (HTTPResult, error) {
 		return HTTPResult{}, err
 	}
 
-	timeout := normalizedTimeout(req.TimeoutMS)
+	timeout := httpTimeout(req.TimeoutMS, s.cfg.ActionPolicy)
+	inputSummary["timeout_ms_effective"] = timeout.Milliseconds()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
@@ -367,7 +377,7 @@ func ReadJSON(r io.Reader, dst any) error {
 	return nil
 }
 
-func validateExecRequest(req ExecRequest) error {
+func validateExecRequest(req ExecRequest, policy config.ActionPolicy) error {
 	if req.Command == "" {
 		return fmt.Errorf("%w: missing command", ErrInvalid)
 	}
@@ -377,6 +387,9 @@ func validateExecRequest(req ExecRequest) error {
 	base := strings.ToLower(filepath.Base(req.Command))
 	if _, denied := deniedExecCommands[base]; denied {
 		return fmt.Errorf("%w: command %q is not allowed", ErrDenied, base)
+	}
+	if !commandAllowed(req.Command, policy.AllowedExecCommands) {
+		return fmt.Errorf("%w: command %q is not in allowed_exec_commands policy", ErrDenied, req.Command)
 	}
 	for _, arg := range req.Args {
 		if containsControl(arg) {
@@ -394,6 +407,9 @@ func validateExecRequest(req ExecRequest) error {
 		if !info.IsDir() {
 			return fmt.Errorf("%w: cwd must be a directory", ErrInvalid)
 		}
+	}
+	if err := validateExecCwd(req.Cwd, policy.AllowedExecRoots); err != nil {
+		return err
 	}
 	return nil
 }
@@ -475,6 +491,28 @@ func normalizedTimeout(timeoutMS int) time.Duration {
 		return 5 * time.Minute
 	}
 	return time.Duration(timeoutMS) * time.Millisecond
+}
+
+func execTimeout(timeoutMS int, policy config.ActionPolicy) time.Duration {
+	return applyTimeoutCeiling(normalizedTimeout(timeoutMS), policy.MaxExecTimeoutMS)
+}
+
+func httpTimeout(timeoutMS int, policy config.ActionPolicy) time.Duration {
+	return applyTimeoutCeiling(normalizedTimeout(timeoutMS), policy.MaxHTTPTimeoutMS)
+}
+
+func applyTimeoutCeiling(base time.Duration, ceilingMS int) time.Duration {
+	if ceilingMS <= 0 {
+		return base
+	}
+	ceiling := time.Duration(ceilingMS) * time.Millisecond
+	if ceiling < time.Millisecond {
+		return time.Millisecond
+	}
+	if base > ceiling {
+		return ceiling
+	}
+	return base
 }
 
 func readLimited(r io.Reader, limit int64) ([]byte, bool, error) {
@@ -571,6 +609,82 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+func commandAllowed(command string, allowed []string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	base := strings.ToLower(filepath.Base(command))
+	for _, item := range allowed {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if strings.ToLower(item) == base || strings.EqualFold(item, command) {
+			return true
+		}
+	}
+	return false
+}
+
+func effectiveExecCwd(cwd string) (string, error) {
+	if strings.TrimSpace(cwd) == "" {
+		return canonicalPath(".")
+	}
+	return canonicalPath(cwd)
+}
+
+func validateExecCwd(cwd string, roots []string) error {
+	if len(roots) == 0 {
+		return nil
+	}
+	if strings.TrimSpace(cwd) == "" {
+		return fmt.Errorf("%w: cwd is required when allowed_exec_roots is configured", ErrDenied)
+	}
+	normalizedCwd, err := canonicalPath(cwd)
+	if err != nil {
+		return fmt.Errorf("%w: cwd: %v", ErrInvalid, err)
+	}
+	for _, root := range roots {
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		normalizedRoot, err := canonicalPath(root)
+		if err != nil {
+			continue
+		}
+		if withinRoot(normalizedCwd, normalizedRoot) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: cwd %q is outside allowed_exec_roots policy", ErrDenied, cwd)
+}
+
+func canonicalPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err == nil {
+		return resolved, nil
+	}
+	if os.IsNotExist(err) {
+		return filepath.Clean(abs), nil
+	}
+	return "", err
+}
+
+func withinRoot(path, root string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
 func statusForError(err error) string {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/shxms/slate/internal/assets"
+	"github.com/shxms/slate/internal/fileutil"
 	"github.com/shxms/slate/internal/mount"
 	"github.com/shxms/slate/internal/provider"
 	"github.com/shxms/slate/internal/provider/memory"
@@ -41,6 +43,24 @@ type StatusInfo struct {
 const baseSessionID = "base"
 
 func Run(opts Options) error {
+	logger := slog.Default()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	go func() {
+		<-sigCh
+		logger.Info("daemon shutdown signal received")
+		fmt.Println("\nShutting down...")
+		cancel()
+	}()
+
+	return run(ctx, opts)
+}
+
+func run(ctx context.Context, opts Options) error {
 	cfg := opts.Config
 
 	// Auto-init: ensure slate dir exists
@@ -94,18 +114,6 @@ func Run(opts Options) error {
 		}
 	}()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-	go func() {
-		<-sigCh
-		fmt.Println("\nShutting down...")
-		cancel()
-	}()
-
 	port := cfg.WebDAVPort
 	if opts.Port > 0 {
 		port = opts.Port
@@ -118,6 +126,8 @@ func Run(opts Options) error {
 		serveErrCh <- t.Serve(ctx)
 	}()
 
+	logger := slog.Default()
+	logger.Info("daemon starting", "slate_dir", cfg.SlateDir, "mount_point", cfg.MountPoint, "port", port)
 	fmt.Println("Slate daemon starting")
 	var statusInfo StatusInfo
 	select {
@@ -133,17 +143,21 @@ func Run(opts Options) error {
 			ReadyAt:     time.Now().UTC().Format(time.RFC3339Nano),
 		}
 
+		logger.Info("daemon ready", "url", url, "mount_point", cfg.MountPoint)
 		fmt.Printf("API ready at %s\n", url)
 		fmt.Printf("Workspace mount point: %s\n", cfg.MountPoint)
 		if mountErr := mount.Mount(url, cfg.MountPoint); mountErr != nil {
 			statusInfo.MountStatus = "failed"
 			statusInfo.MountError = mountErr.Error()
+			logger.Warn("workspace mount failed", "mount_point", cfg.MountPoint, "url", url, "error", mountErr)
 			fmt.Printf("Mount status: failed (%v)\n", mountErr)
 			fmt.Println("Slate is still usable through the local API and direct CLI file commands.")
 		} else {
+			logger.Info("workspace mounted", "mount_point", cfg.MountPoint, "url", url)
 			fmt.Println("Mount status: mounted")
 		}
 		if err := writeStatus(cfg.SlateDir, statusInfo); err != nil {
+			logger.Error("status write failed", "path", statusFilePath, "error", err)
 			fmt.Printf("Failed to write status file: %v\n", err)
 		}
 		fmt.Printf("READY url=%s mount_point=%s mount_status=%s\n", url, cfg.MountPoint, statusInfo.MountStatus)
@@ -163,6 +177,11 @@ func Run(opts Options) error {
 	}
 	cleanupFiles = false
 
+	if err != nil {
+		logger.Error("daemon stopped with error", "error", err)
+	} else {
+		logger.Info("daemon stopped cleanly")
+	}
 	fmt.Println("Slate daemon stopped")
 	return err
 }
@@ -260,39 +279,5 @@ func writeStatus(slateDir string, info StatusInfo) error {
 	if err != nil {
 		return err
 	}
-	return writePrivateFile(statusPath(slateDir), data)
-}
-
-func writePrivateFile(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(0600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return fileutil.WritePrivateFile(statusPath(slateDir), data)
 }
