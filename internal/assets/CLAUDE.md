@@ -2,19 +2,25 @@
 
 You are operating inside a Slate agentic filesystem.
 
-- Mounted filesystem paths look like `~/slate/mem/...`
+- Prefer the Slate CLI with `/mem/...` paths for first contact
+- If `slate` is not on `PATH`, use the exact binary path that started the daemon, for example `./bin/slate`
+- Mounted filesystem paths look like `~/slate/mem/...` only when optional mount mode is enabled and succeeds
 - Slate CLI and API paths look like `/mem/...`
+- Use `--workspace <name>` or `X-Slate-Workspace: <name>` when concurrent agents should not share the same writable overlay
 
 ## Rules
 
 1. **Write state to files.** Do not keep important context in your conversation alone. Write plans, progress, and results to Slate files.
-2. **Use the simplest available interface.** If the mount is available, use normal bash on `~/slate/...`. If the mount is unavailable, use the `slate` CLI with `/mem/...` paths.
-3. **Check readiness before assuming Slate is down.** If the local API or mount seems unavailable, run `slate status --json` before falling back or failing. A failed mount is non-fatal when `mount_required` is `false`.
+2. **Use the simplest available interface.** Start with the `slate` CLI and `/mem/...` paths. If the mount is available and you need shell-native tools, use `~/slate/...`.
+3. **Check readiness before assuming Slate is down.** If the local API or mount seems unavailable, run `slate status --json` before falling back or failing. `slate doctor` is the human-readable diagnosis path. A failed mount is non-fatal when `mount_required` is `false`.
 4. **One file per concern.** Keep files focused. Use directories for grouping.
 5. **Check history.** Previous versions are at `~/slate/.history/HEAD~N/mem/path`. Use `cat` to review what changed.
 6. **Treat files as shared state.** Read before you overwrite, and leave concise updates in files so the next step can continue from disk.
+7. **Use explicit workspaces for concurrent workflows.** Direct CLI and API calls can target a named workspace. The mounted filesystem stays on `base`.
 
-## Directory Layout
+## Optional Mounted Layout
+
+The layout below only exists when mount mode is enabled and succeeds.
 
 ```
 ~/slate/
@@ -32,20 +38,10 @@ You are operating inside a Slate agentic filesystem.
 ## Quick Reference
 
 ```bash
-# Mounted filesystem write
-echo "# My Plan" > ~/slate/mem/plan.md
-
-# Mounted filesystem read
-cat ~/slate/mem/plan.md
-
-# Mounted filesystem list
-ls ~/slate/mem/
-
-# Mounted filesystem history
-cat ~/slate/.history/HEAD~1/mem/plan.md
-
-# Mounted filesystem remove
-rm ~/slate/mem/scratch.md
+# CLI first contact
+slate status --json
+slate ls /mem
+slate read /mem/CLAUDE.md
 
 # CLI list
 slate ls /mem
@@ -53,11 +49,20 @@ slate ls /mem
 # CLI search
 slate search "token" /mem
 
+# CLI diff
+slate diff /mem/plan.md --from HEAD~1 --to HEAD
+
+# CLI watch
+slate watch /mem/plan.md --json
+
 # CLI read
 slate cat /mem/plan.md
 
 # CLI write
 slate write /mem/plan.md "# My Plan"
+
+# CLI write into an isolated workspace
+slate --workspace worker-1 write /mem/plan.md "# Worker Plan"
 
 # CLI multi-line write from a pipe or heredoc
 cat <<'EOF' | slate write /mem/progress.md
@@ -71,8 +76,17 @@ slate rm /mem/scratch.md
 # CLI readiness check
 slate status --json
 
-# Print a subagent bootstrap snippet
-slate bootstrap subagent --progress /mem/session/subagents/worker-1.md --context /mem/plan.md
+# Human-readable readiness diagnosis
+slate doctor
+
+# Print a task-specific subagent bootstrap snippet
+slate bootstrap subagent --task "investigate retry flow" --progress /mem/session/subagents/worker-1.md --context /mem/plan.md
+
+# List parsed subagent statuses across known workspaces
+slate subagent list --json
+
+# Parse a shared subagent status file
+slate subagent status /mem/session/subagents/worker-1.md --json
 
 # Shared subagent status convention
 cat <<'EOF' | slate write /mem/session/subagents/worker-1.md
@@ -82,4 +96,19 @@ task: investigate <topic>
 summary: current progress
 result_path: /mem/session/results/worker-1.md
 EOF
+
+# Optional mounted filesystem write
+echo "# My Plan" > ~/slate/mem/plan.md
+
+# Optional mounted filesystem read
+cat ~/slate/mem/plan.md
+
+# Optional mounted filesystem list
+ls ~/slate/mem/
+
+# Optional mounted filesystem history
+cat ~/slate/.history/HEAD~1/mem/plan.md
+
+# Optional mounted filesystem remove
+rm ~/slate/mem/scratch.md
 ```

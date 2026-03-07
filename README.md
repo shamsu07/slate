@@ -21,28 +21,52 @@ Slate makes context part of the operating environment instead of another prompt 
 ```bash
 make build
 ./bin/slate daemon
+
+# Optional: install once for bare `slate`
+make install PREFIX=$HOME/.local
 ```
 
 On startup Slate will:
 - create `~/.slate` if needed
-- create `~/slate` if needed
-- start the local WebDAV and HTTP server
-- seed `~/slate/mem/CLAUDE.md`
+- start the local API and WebDAV-capable server
+- seed `/mem/CLAUDE.md`
 - print a machine-readable readiness line:
 
 ```text
-READY url=http://127.0.0.1:36587 mount_point=/home/you/slate mount_status=mounted mount_required=false
+READY url=http://127.0.0.1:36587 mount_status=disabled mount_required=false
 ```
 
-If auto-mount fails, Slate still works through the local API and CLI file commands. `mount_status=failed` is non-fatal when `mount_required=false`.
+The default startup path does not create or mount `~/slate`. Use `./bin/slate daemon --mount` when you want the optional WebDAV mount. If auto-mount fails, Slate still works through the local API and CLI file commands. `mount_status=failed` is non-fatal when `mount_required=false`.
+If bare `slate` is not on your `PATH`, keep using `./bin/slate` or install it once with `make install PREFIX=$HOME/.local`.
 
 Path forms:
-- mounted filesystem paths use `~/slate/mem/...`
+- mounted filesystem paths use `~/slate/mem/...` only when mount mode is enabled and succeeds
 - Slate CLI and API paths use `/mem/...`
+- named workspaces are selected with `--workspace` in the CLI or `X-Slate-Workspace` in the API
+
+## Workspaces
+
+Slate now supports explicit named workspaces for direct CLI and API calls.
+
+Semantics:
+- `base` is the default workspace
+- each named workspace is an isolated overlay on top of `base`
+- reads fall back to `base` until that workspace writes its own version of a path
+- history, restore, stats, audit, watch, and diff are all scoped to the effective workspace
+- the mounted `~/slate` filesystem remains bound to `base`
+
+Examples:
+
+```bash
+slate --workspace agent-a write /mem/plan.md "agent a plan"
+slate --workspace agent-a read /mem/plan.md
+curl -H "X-Slate-Workspace: agent-a" http://localhost:36587/_api/v1/history/mem/plan.md
+```
 
 ## CLI
 
 Slate includes direct file commands so agents can work without a WebDAV mount:
+Examples below use bare `slate`. If it is not on `PATH`, substitute `./bin/slate` or the absolute binary path printed by `slate doctor`.
 
 ```bash
 slate ls /mem
@@ -57,21 +81,31 @@ EOF
 echo "from stdin" | slate write /mem/stdin.md
 slate rm /mem/stdin.md
 slate history /mem/notes.md --json
+slate diff /mem/notes.md --from HEAD~1 --to HEAD
+slate watch /mem/notes.md --json
 slate restore /mem/notes.md --head 0
 slate restore /mem/notes.md --head 1
 slate restore /mem/notes.md --commit COMMIT_ID
+slate subagent list --json
+slate subagent status /mem/session/subagents/worker-1.md --json
 slate status --json
-slate bootstrap subagent --progress /mem/session/subagents/worker-1.md --context /mem/plan.md
+slate doctor
+slate bootstrap subagent --task "implement retrykit core" --progress /mem/session/subagents/worker-1.md --context /mem/plan.md
+slate --workspace agent-a write /mem/plan.md "isolated plan"
 ```
 
 `slate status --json` reads the local readiness file written by the daemon and reports operator details such as the DB path, config path, PID path, active action policy, mount state, and whether the mount is required.
+`slate doctor` is the human-readable diagnosis path. It explains whether the daemon is running, whether the API is reachable, whether mount failure is optional, and what to do next.
+`slate daemon --mount` enables the optional WebDAV mount mode for that daemon run.
 `slate write` accepts either an inline content argument or piped stdin. `--stdin` is still available when you want to force stdin mode explicitly.
 `slate search` searches current workspace files without requiring the mount. `slate bootstrap subagent` prints a compact instruction block for delegated agents.
+`slate watch` blocks until one file changes. `slate diff` shows a unified diff between two revisions. `slate subagent status` parses the shared `status:` file convention without NLP. `slate subagent list` scans parsed status files across all known workspaces by default and honors `--workspace` as a filter when you set it.
 
 ## API
 
 All endpoints live under `/_api/v1/` on the same port as WebDAV (default `36587`).
 `GET /_api/v1/help` returns a concise plain-text index for humans. `GET /_api/v1` and `GET /_api/v1/actions` return pretty-printed JSON for agents and operators.
+API callers can scope requests to a named workspace by sending `X-Slate-Workspace: <name>`.
 
 ```bash
 # Discover the API surface
@@ -87,21 +121,27 @@ curl -X DELETE http://localhost:36587/_api/v1/files/mem/notes.md
 # List and inspect
 curl http://localhost:36587/_api/v1/ls/mem
 curl "http://localhost:36587/_api/v1/search/mem?q=todo"
+curl "http://localhost:36587/_api/v1/watch/mem/notes.md?timeout_ms=30000"
 curl http://localhost:36587/_api/v1/stat/mem/notes.md
 curl http://localhost:36587/_api/v1/history/mem/notes.md?limit=10
 curl http://localhost:36587/_api/v1/version/mem/notes.md?commit=COMMIT_ID
+curl "http://localhost:36587/_api/v1/diff/mem/notes.md?from=HEAD~1&to=HEAD"
 curl -X POST http://localhost:36587/_api/v1/restore/mem/notes.md \
   -d '{"head":0}'
 curl -X POST http://localhost:36587/_api/v1/restore/mem/notes.md \
   -d '{"head":1}'
 curl -X POST http://localhost:36587/_api/v1/restore/mem/notes.md \
   -d '{"commit":"COMMIT_ID"}'
+curl http://localhost:36587/_api/v1/subagent/status/mem/session/subagents/worker-1.md
 
 # Health and audit
 curl http://localhost:36587/_api/v1/health
 curl http://localhost:36587/_api/v1/stats
 curl http://localhost:36587/_api/v1/actions/logs
 curl http://localhost:36587/_api/v1/audit
+
+# Same request scoped to a named workspace
+curl -H "X-Slate-Workspace: agent-a" http://localhost:36587/_api/v1/history/mem/notes.md
 ```
 
 ### Native Actions
@@ -158,7 +198,9 @@ Errors are machine-readable:
 - enabled action types
 - whether outbound HTTP is enabled
 - the active action policy
+- whether mount mode is enabled
 - whether the filesystem mount is optional
+- the selected workspace and the workspace-selection header name
 - history depth limit
 - current schema version
 - workspace and data directories
@@ -174,10 +216,12 @@ For local readiness checks, `slate status --json` now distinguishes:
 - whether the local API is actually reachable
 - whether a mount failure is non-fatal
 
+For human operators, `slate doctor` renders the same runtime state as a diagnosis report and suggests the next action to take.
+
 ## Architecture
 
 ```text
-WebDAV Mount + Local API + Direct CLI
+Local API + Direct CLI + Optional WebDAV Mount
     ↓
 VFS (routing, history, path validation)
     ↓
@@ -195,6 +239,7 @@ Slate keeps local configuration in `~/.slate/config.json`:
 ```json
 {
   "slate_dir": "/home/you/.slate",
+  "mount_enabled": true,
   "mount_point": "/home/you/slate",
   "webdav_port": 36587,
   "allow_http_actions": false,
@@ -207,7 +252,7 @@ Slate keeps local configuration in `~/.slate/config.json`:
 }
 ```
 
-The default flow needs no manual editing. Advanced users can change the data directory, mount point, port, outbound HTTP behavior, and action policy limits.
+The default flow needs no manual editing. Advanced users can change the data directory, enable the optional mount mode, choose the mount point and port, and tune outbound HTTP behavior and action policy limits.
 
 ## Build And Test
 

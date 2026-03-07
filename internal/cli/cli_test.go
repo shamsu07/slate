@@ -45,6 +45,7 @@ func executeCmdWithInputErr(t *testing.T, input string, args ...string) (string,
 	searchJSON = false
 	bootstrapProgressPath = "/mem/session/subagents/progress.md"
 	bootstrapContextPaths = nil
+	bootstrapTask = ""
 	statusJSON = false
 	daemonPort = 0
 	historyLimit = 20
@@ -56,10 +57,15 @@ func executeCmdWithInputErr(t *testing.T, input string, args ...string) (string,
 	watchSince = ""
 	watchJSON = false
 	subagentStatusJSON = false
+	subagentListJSON = false
+	subagentListRoot = defaultSubagentListRoot
 	restoreCommit = ""
 	restoreHead = ""
 	cfgSlateDir = ""
 	cfgWorkspace = "base"
+	lookupSlateOnPath = execLookPath
+	currentSlateExecutable = osExecutable
+	currentSlateArg0 = processArg0
 	buf := new(bytes.Buffer)
 	rootCmd.SetOut(buf)
 	rootCmd.SetErr(buf)
@@ -301,6 +307,40 @@ func TestStatusJSONUnreachable(t *testing.T) {
 	}
 }
 
+func TestSlateCommandUsesCurrentExecutableWhenInvokedAsSlate(t *testing.T) {
+	lookupSlateOnPath = func(string) (string, error) {
+		return "", os.ErrNotExist
+	}
+	currentSlateArg0 = func() string { return "./bin/slate" }
+	currentSlateExecutable = func() (string, error) {
+		return "/tmp/slate/bin/slate", nil
+	}
+
+	got := slateCommand("/tmp/slate-data", "agent-a")
+	want := `"/tmp/slate/bin/slate" --slate-dir "/tmp/slate-data" --workspace agent-a`
+	if got != want {
+		t.Fatalf("unexpected slate command: got %q want %q", got, want)
+	}
+}
+
+func TestDoctorCLICommandCheckWarnsWhenSlateMissing(t *testing.T) {
+	lookupSlateOnPath = func(string) (string, error) {
+		return "", os.ErrNotExist
+	}
+	currentSlateArg0 = func() string { return "./bin/slate" }
+	currentSlateExecutable = func() (string, error) {
+		return "/tmp/slate/bin/slate", nil
+	}
+
+	check := doctorCLICommandCheck()
+	if check.level != "WARN" {
+		t.Fatalf("expected WARN level, got %q", check.level)
+	}
+	if !strings.Contains(check.detail, "/tmp/slate/bin/slate") {
+		t.Fatalf("expected direct executable hint, got %q", check.detail)
+	}
+}
+
 func TestDoctorNotRunning(t *testing.T) {
 	dir := t.TempDir()
 	out := executeCmd(t, "doctor", "--slate-dir", dir)
@@ -308,7 +348,7 @@ func TestDoctorNotRunning(t *testing.T) {
 	if !strings.Contains(out, "WARN daemon") || !strings.Contains(out, "not running") {
 		t.Fatalf("expected daemon warning, got: %s", out)
 	}
-	if !strings.Contains(out, `slate --slate-dir "`+dir+`" daemon`) {
+	if !strings.Contains(out, slateCommand(dir, "")+" daemon") {
 		t.Fatalf("expected daemon start hint, got: %s", out)
 	}
 	if !strings.Contains(out, "Use direct CLI paths like /mem/... when the mount is unavailable") {
@@ -385,7 +425,7 @@ func TestBootstrapSubagent(t *testing.T) {
 	dir := t.TempDir()
 	out := executeCmd(t, "bootstrap", "subagent", "--slate-dir", dir, "--progress", "/mem/session/workers/a.md", "--context", "/mem/session/plan.md", "--context", "/mem/session/notes.md")
 
-	if !strings.Contains(out, `slate --slate-dir "`+dir+`" status --json`) {
+	if !strings.Contains(out, slateCommand(dir, "")+" status --json") {
 		t.Fatalf("expected status command in output, got: %s", out)
 	}
 	if !strings.Contains(out, "/mem/session/workers/a.md") {
@@ -409,11 +449,23 @@ func TestBootstrapSubagentUsesUnquotedWorkspaceFlag(t *testing.T) {
 	dir := t.TempDir()
 	out := executeCmd(t, "bootstrap", "subagent", "--slate-dir", dir, "--workspace", "agent-a")
 
-	if !strings.Contains(out, `slate --slate-dir "`+dir+`" --workspace agent-a status --json`) {
+	if !strings.Contains(out, slateCommand(dir, "agent-a")+" status --json") {
 		t.Fatalf("expected unquoted workspace flag in output, got: %s", out)
 	}
 	if strings.Contains(out, `--workspace "agent-a"`) {
 		t.Fatalf("did not expect quoted workspace flag, got: %s", out)
+	}
+}
+
+func TestBootstrapSubagentEmbedsTask(t *testing.T) {
+	dir := t.TempDir()
+	out := executeCmd(t, "bootstrap", "subagent", "--slate-dir", dir, "--task", "implement retrykit core")
+
+	if !strings.Contains(out, "task: implement retrykit core") {
+		t.Fatalf("expected task in bootstrap output, got: %s", out)
+	}
+	if !strings.Contains(out, "summary: working on implement retrykit core") {
+		t.Fatalf("expected task-specific summary, got: %s", out)
 	}
 }
 
@@ -572,6 +624,68 @@ func TestCLISubagentStatusJSON(t *testing.T) {
 	}
 	if status["is_complete"] != true {
 		t.Fatalf("expected is_complete=true, got %v", status["is_complete"])
+	}
+}
+
+func TestCLISubagentListAcrossWorkspaces(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/session/base.md", "status: pending\ntask: base\n")
+	executeCmd(t, "write", "--slate-dir", dir, "--workspace", "agent-a", "/mem/session/subagents/a.md", "status: in_progress\ntask: alpha\n")
+	executeCmd(t, "write", "--slate-dir", dir, "--workspace", "agent-b", "/mem/session/workers/b.md", "status: complete\ntask: beta\n")
+	executeCmd(t, "write", "--slate-dir", dir, "--workspace", "agent-b", "/mem/session/notes.md", "not a status file")
+
+	out := executeCmd(t, "subagent", "list", "--slate-dir", dir, "--json")
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("decode subagent list json: %v", err)
+	}
+	entries := payload["entries"].([]any)
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 status entries, got %d: %s", len(entries), out)
+	}
+
+	got := map[string]string{}
+	for _, raw := range entries {
+		entry := raw.(map[string]any)
+		workspace := entry["workspace"].(string)
+		path := entry["path"].(string)
+		status := entry["status"].(map[string]any)
+		got[workspace+"::"+path] = status["status"].(string)
+	}
+
+	if got["base::/mem/session/base.md"] != "pending" {
+		t.Fatalf("missing base status entry: %v", got)
+	}
+	if got["agent-a::/mem/session/subagents/a.md"] != "in_progress" {
+		t.Fatalf("missing agent-a status entry: %v", got)
+	}
+	if got["agent-b::/mem/session/workers/b.md"] != "complete" {
+		t.Fatalf("missing agent-b status entry: %v", got)
+	}
+	if _, ok := got["agent-a::/mem/session/base.md"]; ok {
+		t.Fatalf("did not expect inherited base status to be duplicated in agent-a: %v", got)
+	}
+}
+
+func TestCLISubagentListHonorsWorkspaceFilter(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	executeCmd(t, "write", "--slate-dir", dir, "--workspace", "agent-a", "/mem/session/subagents/a.md", "status: in_progress\ntask: alpha\n")
+	executeCmd(t, "write", "--slate-dir", dir, "--workspace", "agent-b", "/mem/session/subagents/b.md", "status: blocked\ntask: beta\n")
+
+	out := executeCmd(t, "subagent", "list", "--slate-dir", dir, "--workspace", "agent-a", "--json")
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("decode filtered subagent list json: %v", err)
+	}
+	entries := payload["entries"].([]any)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 filtered status entry, got %d: %s", len(entries), out)
+	}
+	entry := entries[0].(map[string]any)
+	if entry["workspace"] != "agent-a" {
+		t.Fatalf("expected agent-a workspace, got %v", entry["workspace"])
 	}
 }
 

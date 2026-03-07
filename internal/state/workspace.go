@@ -67,3 +67,40 @@ func ensureSession(db execer, workspaceID string) error {
 type execer interface {
 	Exec(query string, args ...any) (sql.Result, error)
 }
+
+type WorkspaceInfo struct {
+	ID        string `json:"id"`
+	CreatedAt string `json:"created_at,omitempty"`
+}
+
+func (e *Engine) ListWorkspaces() ([]WorkspaceInfo, error) {
+	if err := e.beginRead(); err != nil {
+		return nil, err
+	}
+	defer e.endRead()
+
+	rows, err := e.reader.Query(`
+		SELECT id, created_at
+		FROM sessions
+		WHERE COALESCE(closed_at, '') = ''
+		ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, id ASC`,
+		BaseWorkspaceID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var workspaces []WorkspaceInfo
+	for rows.Next() {
+		var info WorkspaceInfo
+		if err := rows.Scan(&info.ID, &info.CreatedAt); err != nil {
+			return nil, err
+		}
+		workspaces = append(workspaces, info)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return workspaces, nil
+}

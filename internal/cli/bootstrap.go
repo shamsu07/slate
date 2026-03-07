@@ -12,6 +12,7 @@ import (
 var (
 	bootstrapProgressPath string
 	bootstrapContextPaths []string
+	bootstrapTask         string
 )
 
 var bootstrapCmd = &cobra.Command{
@@ -45,8 +46,11 @@ var bootstrapSubagentCmd = &cobra.Command{
 		body.WriteString("Start here:\n")
 		fmt.Fprintf(&body, "- %s status --json\n", slateCmd)
 		fmt.Fprintf(&body, "- %s ls /mem\n", slateCmd)
+		if usesBareSlateInvocation() {
+			body.WriteString("- if `slate` is not on PATH, replace it below with the executable you used to start the daemon, for example `./bin/slate`\n")
+		}
 		body.WriteString("\nPath rules:\n")
-		body.WriteString("- use /mem/... with the Slate CLI or API\n")
+		body.WriteString("- prefer the Slate CLI with /mem/... paths for first contact\n")
 		body.WriteString("- use ~/slate/mem/... only when the mount is available\n")
 		body.WriteString("- a failed mount is non-fatal when mount_required is false in status output\n")
 		body.WriteString("\nShared progress:\n")
@@ -65,8 +69,9 @@ var bootstrapSubagentCmd = &cobra.Command{
 		fmt.Fprintf(&body, "- cat <<'EOF' | %s write %s\n", slateCmd, progressPath)
 		body.WriteString("status: in_progress\n")
 		body.WriteString("updated_at: <RFC3339 timestamp>\n")
-		body.WriteString("task: <task>\n")
-		body.WriteString("summary: working on <task>\n")
+		taskText := bootstrapTaskText(bootstrapTask)
+		fmt.Fprintf(&body, "task: %s\n", taskText)
+		fmt.Fprintf(&body, "summary: working on %s\n", taskText)
 		body.WriteString("result_path: /mem/session/results/<name>.md\n")
 		body.WriteString("EOF\n")
 		body.WriteString("\nOptional exec action via the local API:\n")
@@ -83,5 +88,14 @@ var bootstrapSubagentCmd = &cobra.Command{
 func init() {
 	bootstrapSubagentCmd.Flags().StringVar(&bootstrapProgressPath, "progress", "/mem/session/subagents/progress.md", "Slate path where the subagent should write progress")
 	bootstrapSubagentCmd.Flags().StringSliceVar(&bootstrapContextPaths, "context", nil, "Slate paths the subagent should read before working")
+	bootstrapSubagentCmd.Flags().StringVar(&bootstrapTask, "task", "", "Task description to embed in the generated progress template")
 	bootstrapCmd.AddCommand(bootstrapSubagentCmd)
+}
+
+func bootstrapTaskText(task string) string {
+	fields := strings.Fields(task)
+	if len(fields) == 0 {
+		return "<task>"
+	}
+	return strings.Join(fields, " ")
 }

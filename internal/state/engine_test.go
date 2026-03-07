@@ -57,6 +57,28 @@ func TestWorkspaceWriteReadIsolation(t *testing.T) {
 	}
 }
 
+func TestListWorkspaces(t *testing.T) {
+	e := newTestEngine(t)
+
+	if _, err := e.Write("agent-b", "/mem/b.md", []byte("b")); err != nil {
+		t.Fatalf("agent-b write: %v", err)
+	}
+	if _, err := e.Write("agent-a", "/mem/a.md", []byte("a")); err != nil {
+		t.Fatalf("agent-a write: %v", err)
+	}
+
+	workspaces, err := e.ListWorkspaces()
+	if err != nil {
+		t.Fatalf("list workspaces: %v", err)
+	}
+	if len(workspaces) != 3 {
+		t.Fatalf("expected 3 workspaces, got %d", len(workspaces))
+	}
+	if workspaces[0].ID != BaseWorkspaceID || workspaces[1].ID != "agent-a" || workspaces[2].ID != "agent-b" {
+		t.Fatalf("unexpected workspace order: %+v", workspaces)
+	}
+}
+
 func TestReadNotFound(t *testing.T) {
 	e := newTestEngine(t)
 

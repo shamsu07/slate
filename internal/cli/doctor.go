@@ -61,6 +61,7 @@ func renderDoctorReport(cfg config.Config, out statusOutput) string {
 
 func doctorChecks(out statusOutput) []doctorCheck {
 	checks := []doctorCheck{
+		doctorCLICommandCheck(),
 		doctorDaemonCheck(out),
 		doctorReadinessCheck(out),
 		doctorAPICheck(out),
@@ -68,6 +69,28 @@ func doctorChecks(out statusOutput) []doctorCheck {
 		doctorStorageCheck(out),
 	}
 	return checks
+}
+
+func doctorCLICommandCheck() doctorCheck {
+	if path, ok := slateOnPath(); ok {
+		return doctorCheck{
+			level:  "OK",
+			label:  "cli",
+			detail: fmt.Sprintf("slate found on PATH at %s", path),
+		}
+	}
+	if path := currentSlateBinaryPath(); path != "" {
+		return doctorCheck{
+			level:  "WARN",
+			label:  "cli",
+			detail: fmt.Sprintf("slate is not on PATH; use %q directly or install it", path),
+		}
+	}
+	return doctorCheck{
+		level:  "WARN",
+		label:  "cli",
+		detail: "slate is not on PATH; use ./bin/slate directly or install it",
+	}
 }
 
 func doctorDaemonCheck(out statusOutput) doctorCheck {
@@ -224,6 +247,9 @@ func doctorStorageCheck(out statusOutput) doctorCheck {
 
 func doctorNextSteps(cfg config.Config, out statusOutput) []string {
 	var steps []string
+	if _, ok := slateOnPath(); !ok {
+		steps = append(steps, fmt.Sprintf("If `slate` is not on PATH, use %s directly or install it with `make install PREFIX=$HOME/.local`", directSlateInvocationHint()))
+	}
 	switch {
 	case !out.Running:
 		steps = append(steps, fmt.Sprintf("Start the daemon: %s daemon", slateCommand(cfg.SlateDir, "")))

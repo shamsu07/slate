@@ -14,9 +14,10 @@ var (
 )
 
 var daemonCmd = &cobra.Command{
-	Use:   "daemon",
-	Short: "Start the Slate daemon in the foreground",
-	Long:  "Starts the local Slate runtime, prints a READY line once the API is usable, and optionally enables WebDAV mount mode.",
+	Use:     "daemon",
+	Aliases: []string{"start"},
+	Short:   "Start the Slate daemon in the foreground",
+	Long:    "Starts the local Slate runtime, prints a READY line once the API is usable, and optionally enables WebDAV mount mode.",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := config.Load(cfgSlateDir)
 		if err != nil {
