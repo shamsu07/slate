@@ -49,6 +49,17 @@ func runDaemonInstance(t *testing.T, cfg config.Config) string {
 	if info.MountStatus == "" {
 		t.Fatal("expected mount status once daemon is ready")
 	}
+	if !cfg.MountEnabled {
+		if info.MountStatus != "disabled" {
+			t.Fatalf("expected disabled mount status when mount mode is off, got %q", info.MountStatus)
+		}
+		if info.MountPoint != "" {
+			t.Fatalf("expected no mount point in status when mount mode is off, got %q", info.MountPoint)
+		}
+		if _, err := os.Stat(cfg.MountPoint); !os.IsNotExist(err) {
+			t.Fatalf("expected mount path to stay absent when mount mode is off, got err=%v", err)
+		}
+	}
 
 	resp, err := http.Get(info.URL + "/_api/v1/health")
 	if err != nil {

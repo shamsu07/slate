@@ -68,8 +68,13 @@ func run(ctx context.Context, opts Options) error {
 	if err := os.MkdirAll(cfg.SlateDir, 0700); err != nil {
 		return fmt.Errorf("creating slate dir: %w", err)
 	}
-	if err := os.MkdirAll(cfg.MountPoint, 0755); err != nil {
-		return fmt.Errorf("creating mount point: %w", err)
+	if cfg.MountEnabled {
+		if strings.TrimSpace(cfg.MountPoint) == "" {
+			return fmt.Errorf("creating mount point: mount_enabled is true but mount_point is empty")
+		}
+		if err := os.MkdirAll(cfg.MountPoint, 0755); err != nil {
+			return fmt.Errorf("creating mount point: %w", err)
+		}
 	}
 	if err := ensureConfigFile(cfg); err != nil {
 		return fmt.Errorf("ensuring config file: %w", err)
@@ -128,7 +133,7 @@ func run(ctx context.Context, opts Options) error {
 	}()
 
 	logger := slog.Default()
-	logger.Info("daemon starting", "slate_dir", cfg.SlateDir, "mount_point", cfg.MountPoint, "port", port)
+	logger.Info("daemon starting", "slate_dir", cfg.SlateDir, "mount_enabled", cfg.MountEnabled, "mount_point", cfg.MountPoint, "port", port)
 	fmt.Println("Slate daemon starting")
 	var statusInfo StatusInfo
 	select {
@@ -139,34 +144,41 @@ func run(ctx context.Context, opts Options) error {
 		statusInfo = StatusInfo{
 			PID:           os.Getpid(),
 			URL:           url,
-			MountPoint:    cfg.MountPoint,
-			MountStatus:   "mounted",
 			MountRequired: false,
 			ReadyAt:       time.Now().UTC().Format(time.RFC3339Nano),
 		}
 
-		logger.Info("daemon ready", "url", url, "mount_point", cfg.MountPoint)
+		logger.Info("daemon ready", "url", url, "mount_enabled", cfg.MountEnabled, "mount_point", cfg.MountPoint)
 		fmt.Printf("API ready at %s\n", url)
-		fmt.Printf("Workspace mount point: %s\n", cfg.MountPoint)
-		if mountErr := mount.Mount(url, cfg.MountPoint); mountErr != nil {
-			statusInfo.MountStatus = "failed"
-			statusInfo.MountError = mountErr.Error()
-			logger.Warn("workspace mount failed", "mount_point", cfg.MountPoint, "url", url, "error", mountErr)
-			fmt.Printf("Mount status: failed (%v)\n", mountErr)
-			fmt.Println("Slate is still usable through the local API and direct CLI file commands.")
+		if cfg.MountEnabled {
+			statusInfo.MountPoint = cfg.MountPoint
+			statusInfo.MountStatus = "mounted"
+			fmt.Printf("Workspace mount point: %s\n", cfg.MountPoint)
+			if mountErr := mount.Mount(url, cfg.MountPoint); mountErr != nil {
+				statusInfo.MountStatus = "failed"
+				statusInfo.MountError = mountErr.Error()
+				logger.Warn("workspace mount failed", "mount_point", cfg.MountPoint, "url", url, "error", mountErr)
+				fmt.Printf("Mount status: failed (%v)\n", mountErr)
+				fmt.Println("Slate is still usable through the local API and direct CLI file commands.")
+			} else {
+				logger.Info("workspace mounted", "mount_point", cfg.MountPoint, "url", url)
+				fmt.Println("Mount status: mounted")
+			}
 		} else {
-			logger.Info("workspace mounted", "mount_point", cfg.MountPoint, "url", url)
-			fmt.Println("Mount status: mounted")
+			statusInfo.MountStatus = "disabled"
+			logger.Info("mount mode disabled", "url", url)
+			fmt.Println("Mount status: disabled")
+			fmt.Println("Slate is ready through the local API and direct CLI file commands.")
 		}
 		if err := writeStatus(cfg.SlateDir, statusInfo); err != nil {
 			logger.Error("status write failed", "path", statusFilePath, "error", err)
 			fmt.Printf("Failed to write status file: %v\n", err)
 		}
-		fmt.Printf("READY url=%s mount_point=%s mount_status=%s mount_required=%t\n", url, cfg.MountPoint, statusInfo.MountStatus, statusInfo.MountRequired)
+		fmt.Println(readyLine(statusInfo))
 	}
 
 	err = <-serveErrCh
-	if statusInfo.URL != "" && statusInfo.MountStatus == "mounted" {
+	if cfg.MountEnabled && statusInfo.URL != "" && statusInfo.MountStatus == "mounted" {
 		if unmountErr := mount.Unmount(statusInfo.URL, cfg.MountPoint); err == nil && unmountErr != nil {
 			err = unmountErr
 		}
@@ -282,4 +294,18 @@ func writeStatus(slateDir string, info StatusInfo) error {
 		return err
 	}
 	return fileutil.WritePrivateFile(statusPath(slateDir), data)
+}
+
+func readyLine(info StatusInfo) string {
+	parts := []string{
+		fmt.Sprintf("READY url=%s", info.URL),
+	}
+	if strings.TrimSpace(info.MountPoint) != "" {
+		parts = append(parts, fmt.Sprintf("mount_point=%s", info.MountPoint))
+	}
+	parts = append(parts,
+		fmt.Sprintf("mount_status=%s", info.MountStatus),
+		fmt.Sprintf("mount_required=%t", info.MountRequired),
+	)
+	return strings.Join(parts, " ")
 }

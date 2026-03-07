@@ -10,6 +10,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/shxms/slate/internal/state"
 )
 
 func executeCmd(t *testing.T, args ...string) string {
@@ -46,9 +49,17 @@ func executeCmdWithInputErr(t *testing.T, input string, args ...string) (string,
 	daemonPort = 0
 	historyLimit = 20
 	historyJSON = false
+	diffFrom = ""
+	diffTo = ""
+	diffJSON = false
+	watchTimeoutMS = 30000
+	watchSince = ""
+	watchJSON = false
+	subagentStatusJSON = false
 	restoreCommit = ""
 	restoreHead = ""
 	cfgSlateDir = ""
+	cfgWorkspace = "base"
 	buf := new(bytes.Buffer)
 	rootCmd.SetOut(buf)
 	rootCmd.SetErr(buf)
@@ -290,6 +301,86 @@ func TestStatusJSONUnreachable(t *testing.T) {
 	}
 }
 
+func TestDoctorNotRunning(t *testing.T) {
+	dir := t.TempDir()
+	out := executeCmd(t, "doctor", "--slate-dir", dir)
+
+	if !strings.Contains(out, "WARN daemon") || !strings.Contains(out, "not running") {
+		t.Fatalf("expected daemon warning, got: %s", out)
+	}
+	if !strings.Contains(out, `slate --slate-dir "`+dir+`" daemon`) {
+		t.Fatalf("expected daemon start hint, got: %s", out)
+	}
+	if !strings.Contains(out, "Use direct CLI paths like /mem/... when the mount is unavailable") {
+		t.Fatalf("expected mountless CLI guidance, got: %s", out)
+	}
+}
+
+func TestDoctorReachableMounted(t *testing.T) {
+	dir := t.TempDir()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_api/v1/health" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer server.Close()
+
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{}`), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "slate.db"), []byte("db"), 0600); err != nil {
+		t.Fatalf("write db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "slate.pid"), []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+		t.Fatalf("write pid: %v", err)
+	}
+	statusJSON := `{"pid":` + strconv.Itoa(os.Getpid()) + `,"url":"` + server.URL + `","mount_point":"/tmp/slate","mount_status":"mounted","mount_required":false}`
+	if err := os.WriteFile(filepath.Join(dir, "status.json"), []byte(statusJSON), 0600); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+
+	out := executeCmd(t, "doctor", "--slate-dir", dir)
+	if !strings.Contains(out, "OK   daemon") {
+		t.Fatalf("expected daemon ok, got: %s", out)
+	}
+	if !strings.Contains(out, "OK   api") || !strings.Contains(out, server.URL) {
+		t.Fatalf("expected api ok with live url, got: %s", out)
+	}
+	if !strings.Contains(out, "OK   mount") || !strings.Contains(out, "mounted at /tmp/slate") {
+		t.Fatalf("expected mount ok, got: %s", out)
+	}
+}
+
+func TestDoctorOptionalMountFailure(t *testing.T) {
+	dir := t.TempDir()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_api/v1/health" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer server.Close()
+
+	if err := os.WriteFile(filepath.Join(dir, "slate.pid"), []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+		t.Fatalf("write pid: %v", err)
+	}
+	statusJSON := `{"pid":` + strconv.Itoa(os.Getpid()) + `,"url":"` + server.URL + `","mount_point":"/tmp/slate","mount_status":"failed","mount_required":false,"mount_error":"gio mount: exit status 1"}`
+	if err := os.WriteFile(filepath.Join(dir, "status.json"), []byte(statusJSON), 0600); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+
+	out := executeCmd(t, "doctor", "--slate-dir", dir)
+	if !strings.Contains(out, "WARN mount") || !strings.Contains(out, "mount failed but is optional") {
+		t.Fatalf("expected optional mount warning, got: %s", out)
+	}
+	if !strings.Contains(out, "Mount failure is non-fatal; continue with direct CLI or API access") {
+		t.Fatalf("expected fallback guidance, got: %s", out)
+	}
+}
+
 func TestBootstrapSubagent(t *testing.T) {
 	dir := t.TempDir()
 	out := executeCmd(t, "bootstrap", "subagent", "--slate-dir", dir, "--progress", "/mem/session/workers/a.md", "--context", "/mem/session/plan.md", "--context", "/mem/session/notes.md")
@@ -311,6 +402,73 @@ func TestBootstrapSubagent(t *testing.T) {
 	}
 	if !strings.Contains(out, "/_api/v1/actions/exec") {
 		t.Fatalf("expected exec action example, got: %s", out)
+	}
+}
+
+func TestBootstrapSubagentUsesUnquotedWorkspaceFlag(t *testing.T) {
+	dir := t.TempDir()
+	out := executeCmd(t, "bootstrap", "subagent", "--slate-dir", dir, "--workspace", "agent-a")
+
+	if !strings.Contains(out, `slate --slate-dir "`+dir+`" --workspace agent-a status --json`) {
+		t.Fatalf("expected unquoted workspace flag in output, got: %s", out)
+	}
+	if strings.Contains(out, `--workspace "agent-a"`) {
+		t.Fatalf("did not expect quoted workspace flag, got: %s", out)
+	}
+}
+
+func TestBootstrapSubagentUsesLiveDaemonURL(t *testing.T) {
+	dir := t.TempDir()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_api/v1/health" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer server.Close()
+
+	if err := os.WriteFile(filepath.Join(dir, "slate.pid"), []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+		t.Fatalf("write pid: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "status.json"), []byte(`{"pid":`+strconv.Itoa(os.Getpid())+`,"url":"`+server.URL+`"}`), 0600); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+
+	out := executeCmd(t, "bootstrap", "subagent", "--slate-dir", dir)
+	if !strings.Contains(out, server.URL+"/_api/v1/actions/exec") {
+		t.Fatalf("expected live daemon url in bootstrap output, got: %s", out)
+	}
+}
+
+func TestCLIWorkspaceIsolation(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/shared.md", "base")
+	executeCmd(t, "write", "--slate-dir", dir, "--workspace", "agent-a", "/mem/shared.md", "agent-a")
+
+	if got := executeCmd(t, "read", "--slate-dir", dir, "/mem/shared.md"); got != "base" {
+		t.Fatalf("expected base workspace content, got %q", got)
+	}
+	if got := executeCmd(t, "read", "--slate-dir", dir, "--workspace", "agent-a", "/mem/shared.md"); got != "agent-a" {
+		t.Fatalf("expected agent-a workspace content, got %q", got)
+	}
+	if got := executeCmd(t, "read", "--slate-dir", dir, "--workspace", "agent-b", "/mem/shared.md"); got != "base" {
+		t.Fatalf("expected agent-b to inherit base content, got %q", got)
+	}
+}
+
+func TestCLIWorkspaceFlagAcceptedBeforeSubcommand(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+
+	executeCmd(t, "--slate-dir", dir, "--workspace", "agent-a", "write", "/mem/root-flag.md", "agent-a")
+
+	if got := executeCmd(t, "--slate-dir", dir, "--workspace", "agent-a", "read", "/mem/root-flag.md"); got != "agent-a" {
+		t.Fatalf("expected root-level workspace flag to select agent-a, got %q", got)
+	}
+	if _, err := executeCmdErr(t, "--slate-dir", dir, "read", "/mem/root-flag.md"); err == nil {
+		t.Fatal("expected base workspace to stay unchanged")
 	}
 }
 
@@ -348,6 +506,72 @@ func TestCLIRestoreByHead(t *testing.T) {
 	readOut := executeCmd(t, "read", "--slate-dir", dir, "/mem/restore.md")
 	if readOut != "v1" {
 		t.Fatalf("expected restored content v1, got %q", readOut)
+	}
+}
+
+func TestCLIDiff(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/diff.md", "one\nsame\n")
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/diff.md", "two\nsame\n")
+
+	out := executeCmd(t, "diff", "--slate-dir", dir, "/mem/diff.md")
+	if !strings.Contains(out, "--- /mem/diff.md (HEAD~1)") {
+		t.Fatalf("expected from header, got: %s", out)
+	}
+	if !strings.Contains(out, "-one") || !strings.Contains(out, "+two") {
+		t.Fatalf("expected unified diff body, got: %s", out)
+	}
+}
+
+func TestCLIWatchJSON(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/watch.md", "v1")
+
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		engine, err := state.Open(filepath.Join(dir, "slate.db"))
+		if err != nil {
+			return
+		}
+		defer engine.Close()
+		_, _ = engine.Write("base", "/mem/watch.md", []byte("v2"))
+	}()
+
+	out := executeCmd(t, "watch", "--slate-dir", dir, "--timeout-ms", "1000", "--json", "/mem/watch.md")
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("decode watch json: %v", err)
+	}
+	if payload["timed_out"] != false {
+		t.Fatalf("expected timed_out=false, got %v", payload["timed_out"])
+	}
+	snapshot := payload["snapshot"].(map[string]any)
+	if snapshot["exists"] != true {
+		t.Fatalf("expected existing snapshot, got %v", snapshot)
+	}
+	if snapshot["commit_id"] == "" {
+		t.Fatalf("expected commit_id in watch snapshot, got %v", snapshot)
+	}
+}
+
+func TestCLISubagentStatusJSON(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/session/worker-a.md", "status: complete\nsummary: finished\nresult_path: /mem/out.md\n")
+
+	out := executeCmd(t, "subagent", "status", "--slate-dir", dir, "--json", "/mem/session/worker-a.md")
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("decode subagent json: %v", err)
+	}
+	status := payload["status"].(map[string]any)
+	if status["status"] != "complete" {
+		t.Fatalf("expected complete status, got %v", status["status"])
+	}
+	if status["is_complete"] != true {
+		t.Fatalf("expected is_complete=true, got %v", status["is_complete"])
 	}
 }
 

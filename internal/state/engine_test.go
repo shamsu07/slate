@@ -36,6 +36,27 @@ func TestWriteRead(t *testing.T) {
 	}
 }
 
+func TestWorkspaceWriteReadIsolation(t *testing.T) {
+	e := newTestEngine(t)
+
+	if _, err := e.Write("base", "/mem/shared.md", []byte("base")); err != nil {
+		t.Fatalf("base write: %v", err)
+	}
+	if _, err := e.Write("agent-a", "/mem/shared.md", []byte("agent-a")); err != nil {
+		t.Fatalf("workspace write: %v", err)
+	}
+
+	if data, err := e.Read("base", "/mem/shared.md"); err != nil || string(data) != "base" {
+		t.Fatalf("expected base content, got %q err=%v", data, err)
+	}
+	if data, err := e.Read("agent-a", "/mem/shared.md"); err != nil || string(data) != "agent-a" {
+		t.Fatalf("expected agent-a content, got %q err=%v", data, err)
+	}
+	if data, err := e.Read("agent-b", "/mem/shared.md"); err != nil || string(data) != "base" {
+		t.Fatalf("expected agent-b to inherit base content, got %q err=%v", data, err)
+	}
+}
+
 func TestReadNotFound(t *testing.T) {
 	e := newTestEngine(t)
 
@@ -132,6 +153,32 @@ func TestReadAt(t *testing.T) {
 	}
 	if string(data) != "v1" {
 		t.Fatalf("got %q, want %q", data, "v1")
+	}
+}
+
+func TestReadAtHonorsWorkspaceScope(t *testing.T) {
+	e := newTestEngine(t)
+
+	baseID, err := e.Write("base", "/mem/f.md", []byte("base"))
+	if err != nil {
+		t.Fatalf("base write: %v", err)
+	}
+	agentID, err := e.Write("agent-a", "/mem/f.md", []byte("agent-a"))
+	if err != nil {
+		t.Fatalf("agent write: %v", err)
+	}
+
+	if data, err := e.ReadAt("agent-a", "/mem/f.md", agentID); err != nil || string(data) != "agent-a" {
+		t.Fatalf("expected agent-a revision, got %q err=%v", data, err)
+	}
+	if data, err := e.ReadAt("agent-a", "/mem/f.md", baseID); err != nil || string(data) != "base" {
+		t.Fatalf("expected base revision fallback, got %q err=%v", data, err)
+	}
+	if _, err := e.ReadAt("base", "/mem/f.md", agentID); err != ErrNotFound {
+		t.Fatalf("expected base workspace to reject agent-a commit, got %v", err)
+	}
+	if _, err := e.ReadAt("agent-b", "/mem/f.md", agentID); err != ErrNotFound {
+		t.Fatalf("expected agent-b workspace to reject agent-a commit, got %v", err)
 	}
 }
 

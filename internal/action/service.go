@@ -75,6 +75,17 @@ func New(cfg config.Config, v *vfs.VFS, e *state.Engine) *Service {
 	}
 }
 
+func (s *Service) WithVFS(v *vfs.VFS) *Service {
+	if s == nil {
+		return nil
+	}
+	return &Service{
+		cfg:    s.cfg,
+		vfs:    v,
+		engine: s.engine,
+	}
+}
+
 type ExecRequest struct {
 	Command   string            `json:"command"`
 	Args      []string          `json:"args,omitempty"`

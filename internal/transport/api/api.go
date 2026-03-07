@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/shxms/slate/internal/action"
 	"github.com/shxms/slate/internal/state"
+	"github.com/shxms/slate/internal/subagent"
 	"github.com/shxms/slate/internal/vfs"
 	"github.com/shxms/slate/pkg/config"
 )
@@ -20,6 +22,7 @@ import (
 const (
 	maxFileBodyBytes = 8 << 20
 	maxQueryLimit    = 500
+	workspaceHeader  = "X-Slate-Workspace"
 )
 
 type Handler struct {
@@ -91,10 +94,13 @@ func (h *Handler) registerRoutes() {
 	h.mux.HandleFunc("GET /_api/v1/ls/{path...}", h.handleList)
 	h.mux.HandleFunc("GET /_api/v1/search", h.handleSearch)
 	h.mux.HandleFunc("GET /_api/v1/search/{path...}", h.handleSearch)
+	h.mux.HandleFunc("GET /_api/v1/watch/{path...}", h.handleWatch)
 
 	h.mux.HandleFunc("GET /_api/v1/history/{path...}", h.handleHistory)
 	h.mux.HandleFunc("GET /_api/v1/version/{path...}", h.handleVersion)
+	h.mux.HandleFunc("GET /_api/v1/diff/{path...}", h.handleDiff)
 	h.mux.HandleFunc("POST /_api/v1/restore/{path...}", h.handleRestore)
+	h.mux.HandleFunc("GET /_api/v1/subagent/status/{path...}", h.handleSubagentStatus)
 }
 
 func (h *Handler) withMiddleware(next http.Handler) http.Handler {
@@ -136,6 +142,11 @@ func (h *Handler) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 		"api_prefix":  "/_api/v1",
 		"help_path":   "/_api/v1/help",
 		"health_path": "/_api/v1/health",
+		"workspace": map[string]any{
+			"header":  workspaceHeader,
+			"default": state.BaseWorkspaceID,
+			"note":    "CLI and API operations default to the base workspace; API callers can override per request with X-Slate-Workspace",
+		},
 		"actions": map[string]any{
 			"path":        "/_api/v1/actions",
 			"description": "Built-in action contracts and request or response fields",
@@ -171,6 +182,15 @@ func (h *Handler) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 					"limit": "optional integer, capped by query_limit_max",
 				},
 			},
+			"watch": map[string]any{
+				"method":      http.MethodGet,
+				"path":        "/_api/v1/watch/{path...}",
+				"description": "Block until one file changes or a timeout is reached",
+				"query": map[string]any{
+					"timeout_ms":   "optional integer timeout in milliseconds; default 30000; 0 waits indefinitely",
+					"since_commit": "optional string last-seen commit id to avoid races between read and watch",
+				},
+			},
 			"stat": map[string]any{
 				"method":      http.MethodGet,
 				"path":        "/_api/v1/stat/{path...}",
@@ -190,6 +210,15 @@ func (h *Handler) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 				"description": "Read a file at a specific commit id",
 				"query": map[string]any{
 					"commit": "required string commit id",
+				},
+			},
+			"diff": map[string]any{
+				"method":      http.MethodGet,
+				"path":        "/_api/v1/diff/{path...}",
+				"description": "Get a unified diff between two revisions of one file",
+				"query": map[string]any{
+					"from": "optional revision selector: commit id, HEAD, HEAD~N, or EMPTY",
+					"to":   "optional revision selector: commit id, HEAD, HEAD~N, or EMPTY",
 				},
 			},
 			"restore": map[string]any{
@@ -223,6 +252,13 @@ func (h *Handler) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 				},
 			},
 		},
+		"subagent": map[string]any{
+			"status": map[string]any{
+				"method":      http.MethodGet,
+				"path":        "/_api/v1/subagent/status/{path...}",
+				"description": "Parse a delegated-agent progress file using the shared key:value status convention",
+			},
+		},
 	})
 }
 
@@ -232,7 +268,7 @@ Slate API Index
 
 Path forms:
 - CLI and API paths use /mem/... (example: /mem/notes.md)
-- Mounted filesystem paths use ~/slate/mem/... when WebDAV mount succeeds
+- Mounted filesystem paths use ~/slate/mem/... when optional WebDAV mount mode is enabled and succeeds
 
 Discovery:
 - GET /_api/v1
@@ -240,15 +276,22 @@ Discovery:
 - GET /_api/v1/actions
 - GET /_api/v1/health
 
+Workspace selection:
+- API callers can send X-Slate-Workspace: <name>
+- if omitted, the request uses workspace "base"
+- the WebDAV mount remains bound to the base workspace
+
 Files:
 - GET    /_api/v1/files/{path...}
 - PUT    /_api/v1/files/{path...}
 - DELETE /_api/v1/files/{path...}
 - GET    /_api/v1/ls/{path...}
 - GET    /_api/v1/search/{path...}?q=QUERY
+- GET    /_api/v1/watch/{path...}?timeout_ms=30000
 - GET    /_api/v1/stat/{path...}
 - GET    /_api/v1/history/{path...}?limit=10
 - GET    /_api/v1/version/{path...}?commit=COMMIT_ID
+- GET    /_api/v1/diff/{path...}?from=HEAD~1&to=HEAD
 - POST   /_api/v1/restore/{path...}
 
 Actions:
@@ -266,6 +309,9 @@ Audit:
 - GET /_api/v1/audit
 - GET /_api/v1/actions/logs
 
+Subagents:
+- GET /_api/v1/subagent/status/{path...}
+
 Example:
 - curl -X PUT http://127.0.0.1:36587/_api/v1/files/mem/notes.md -d 'hello'
 - curl http://127.0.0.1:36587/_api/v1/files/mem/notes.md
@@ -282,20 +328,34 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"history_depth_limit": vfs.HistoryDepthLimit(),
 		"query_limit_max":     maxQueryLimit,
 		"schema_version":      state.SchemaVersion(),
+		"mount_enabled":       h.cfg.MountEnabled,
 		"mount_required":      false,
-		"workspace_root":      h.cfg.MountPoint,
+		"workspace_root":      workspaceRoot(h.cfg),
 		"slate_dir":           h.cfg.SlateDir,
 		"db_path":             h.cfg.DBPath(),
 		"config_path":         h.cfg.ConfigPath(),
 		"pid":                 os.Getpid(),
-		"session":             h.vfs.SessionID(),
+		"workspace":           state.BaseWorkspaceID,
+		"workspace_header":    workspaceHeader,
+		"workspace_default":   state.BaseWorkspaceID,
 		"api_prefix":          "/_api/v1",
 		"discovery_path":      "/_api/v1",
 	})
 }
 
+func workspaceRoot(cfg config.Config) string {
+	if !cfg.MountEnabled {
+		return ""
+	}
+	return cfg.MountPoint
+}
+
 func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request) {
-	s, err := h.engine.GetStats(h.vfs.SessionID())
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
+	s, err := h.engine.GetStats(workspace.SessionID())
 	if err != nil {
 		writeErrorPayload(w, http.StatusInternalServerError, "internal", err.Error(), nil)
 		return
@@ -305,6 +365,7 @@ func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request) {
 		dbSizeBytes = info.Size()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace":        workspace.SessionID(),
 		"file_count":       s.FileCount,
 		"commit_count":     s.CommitCount,
 		"action_count":     s.ActionCount,
@@ -315,21 +376,29 @@ func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleAudit(w http.ResponseWriter, r *http.Request) {
-	audit, err := h.engine.ListAudit(h.vfs.SessionID(), parseLimit(r, 50))
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
+	audit, err := h.engine.ListAudit(workspace.SessionID(), parseLimit(r, 50))
 	if err != nil {
 		writeErrorPayload(w, http.StatusInternalServerError, "internal", err.Error(), nil)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": audit})
+	writeJSON(w, http.StatusOK, map[string]any{"workspace": workspace.SessionID(), "events": audit})
 }
 
 func (h *Handler) handleActionLogs(w http.ResponseWriter, r *http.Request) {
-	logs, err := h.engine.ListActionLogs(h.vfs.SessionID(), parseLimit(r, 50))
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
+	logs, err := h.engine.ListActionLogs(workspace.SessionID(), parseLimit(r, 50))
 	if err != nil {
 		writeErrorPayload(w, http.StatusInternalServerError, "internal", err.Error(), nil)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"actions": logs})
+	writeJSON(w, http.StatusOK, map[string]any{"workspace": workspace.SessionID(), "actions": logs})
 }
 
 func (h *Handler) handleActionDiscovery(w http.ResponseWriter, r *http.Request) {
@@ -339,12 +408,16 @@ func (h *Handler) handleActionDiscovery(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *Handler) handleActionExec(w http.ResponseWriter, r *http.Request) {
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
 	var req action.ExecRequest
 	if err := action.ReadJSON(r.Body, &req); err != nil {
 		writeActionError(w, err, map[string]any{"action": "exec"})
 		return
 	}
-	result, err := h.actions.Exec(req)
+	result, err := h.actions.WithVFS(workspace).Exec(req)
 	if err != nil {
 		writeActionError(w, err, map[string]any{"action": "exec"})
 		return
@@ -353,12 +426,16 @@ func (h *Handler) handleActionExec(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleActionHTTP(w http.ResponseWriter, r *http.Request) {
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
 	var req action.HTTPRequest
 	if err := action.ReadJSON(r.Body, &req); err != nil {
 		writeActionError(w, err, map[string]any{"action": "http"})
 		return
 	}
-	result, err := h.actions.HTTP(req)
+	result, err := h.actions.WithVFS(workspace).HTTP(req)
 	if err != nil {
 		writeActionError(w, err, map[string]any{"action": "http", "target": req.URL})
 		return
@@ -367,12 +444,16 @@ func (h *Handler) handleActionHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleActionRead(w http.ResponseWriter, r *http.Request) {
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
 	var req action.ReadRequest
 	if err := action.ReadJSON(r.Body, &req); err != nil {
 		writeActionError(w, err, map[string]any{"action": "read"})
 		return
 	}
-	result, err := h.actions.Read(req)
+	result, err := h.actions.WithVFS(workspace).Read(req)
 	if err != nil {
 		writeActionError(w, err, map[string]any{"action": "read", "path": req.Path})
 		return
@@ -381,12 +462,16 @@ func (h *Handler) handleActionRead(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleActionWrite(w http.ResponseWriter, r *http.Request) {
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
 	var req action.WriteRequest
 	if err := action.ReadJSON(r.Body, &req); err != nil {
 		writeActionError(w, err, map[string]any{"action": "write"})
 		return
 	}
-	result, err := h.actions.Write(req)
+	result, err := h.actions.WithVFS(workspace).Write(req)
 	if err != nil {
 		writeActionError(w, err, map[string]any{"action": "write", "path": req.Path})
 		return
@@ -395,8 +480,12 @@ func (h *Handler) handleActionWrite(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleFileGet(w http.ResponseWriter, r *http.Request) {
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
 	path := "/" + r.PathValue("path")
-	data, err := h.vfs.Read(path)
+	data, err := workspace.Read(path)
 	if err != nil {
 		writePathError(w, err, path)
 		return
@@ -406,6 +495,10 @@ func (h *Handler) handleFileGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleFilePut(w http.ResponseWriter, r *http.Request) {
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
 	path := "/" + r.PathValue("path")
 	data, err := io.ReadAll(io.LimitReader(r.Body, maxFileBodyBytes+1))
 	if err != nil {
@@ -419,7 +512,7 @@ func (h *Handler) handleFilePut(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if err := h.vfs.Write(path, data); err != nil {
+	if err := workspace.Write(path, data); err != nil {
 		writePathError(w, err, path)
 		return
 	}
@@ -427,8 +520,12 @@ func (h *Handler) handleFilePut(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleFileDelete(w http.ResponseWriter, r *http.Request) {
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
 	path := "/" + r.PathValue("path")
-	if err := h.vfs.Delete(path); err != nil {
+	if err := workspace.Delete(path); err != nil {
 		writePathError(w, err, path)
 		return
 	}
@@ -436,13 +533,18 @@ func (h *Handler) handleFileDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleStat(w http.ResponseWriter, r *http.Request) {
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
 	path := "/" + r.PathValue("path")
-	meta, err := h.vfs.Stat(path)
+	meta, err := workspace.Stat(path)
 	if err != nil {
 		writePathError(w, err, path)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace": workspace.SessionID(),
 		"path":      meta.Path,
 		"size":      meta.Size,
 		"mod_time":  meta.ModTime,
@@ -451,8 +553,12 @@ func (h *Handler) handleStat(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
 	path := "/" + r.PathValue("path")
-	entries, err := h.vfs.List(path)
+	entries, err := workspace.List(path)
 	if err != nil {
 		writePathError(w, err, path)
 		return
@@ -467,10 +573,14 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 	for i, e := range entries {
 		out[i] = entry{Name: e.Name, IsDir: e.IsDir, Size: e.Size, ModTime: e.ModTime}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"entries": out})
+	writeJSON(w, http.StatusOK, map[string]any{"workspace": workspace.SessionID(), "entries": out})
 }
 
 func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
 	path := "/mem"
 	if raw := r.PathValue("path"); raw != "" {
 		path = "/" + raw
@@ -484,35 +594,70 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	matches, err := h.vfs.Search(path, query, parseLimit(r, 50))
+	matches, err := workspace.Search(path, query, parseLimit(r, 50))
 	if err != nil {
 		writePathError(w, err, path)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"path":    path,
-		"query":   query,
-		"matches": matches,
+		"workspace": workspace.SessionID(),
+		"path":      path,
+		"query":     query,
+		"matches":   matches,
+	})
+}
+
+func (h *Handler) handleWatch(w http.ResponseWriter, r *http.Request) {
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
+	path := "/" + r.PathValue("path")
+	timeout, err := parseTimeoutMS(r.URL.Query().Get("timeout_ms"), 30000)
+	if err != nil {
+		writeErrorPayload(w, http.StatusBadRequest, "invalid_request", err.Error(), map[string]any{"path": path})
+		return
+	}
+	snapshot, timedOut, err := workspace.WaitForChange(r.Context(), path, r.URL.Query().Get("since_commit"), timeout)
+	if err != nil {
+		writePathError(w, err, path)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace":    workspace.SessionID(),
+		"path":         path,
+		"timed_out":    timedOut,
+		"changed":      !timedOut,
+		"since_commit": strings.TrimSpace(r.URL.Query().Get("since_commit")),
+		"snapshot":     snapshot,
 	})
 }
 
 func (h *Handler) handleHistory(w http.ResponseWriter, r *http.Request) {
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
 	path := "/" + r.PathValue("path")
-	if err := h.vfs.ValidateWorkspacePath(path); err != nil {
+	if err := workspace.ValidateWorkspacePath(path); err != nil {
 		writePathError(w, err, path)
 		return
 	}
-	commits, err := h.engine.CommitLog(h.vfs.SessionID(), path, parseLimit(r, 20))
+	commits, err := h.engine.CommitLog(workspace.SessionID(), path, parseLimit(r, 20))
 	if err != nil {
 		writeErrorPayload(w, http.StatusInternalServerError, "internal", err.Error(), map[string]any{"path": path})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"commits": commits})
+	writeJSON(w, http.StatusOK, map[string]any{"workspace": workspace.SessionID(), "commits": commits})
 }
 
 func (h *Handler) handleVersion(w http.ResponseWriter, r *http.Request) {
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
 	path := "/" + r.PathValue("path")
-	if err := h.vfs.ValidateWorkspacePath(path); err != nil {
+	if err := workspace.ValidateWorkspacePath(path); err != nil {
 		writePathError(w, err, path)
 		return
 	}
@@ -524,7 +669,7 @@ func (h *Handler) handleVersion(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	data, err := h.engine.ReadAt(h.vfs.SessionID(), path, state.CommitID(commitID))
+	data, err := h.engine.ReadAt(workspace.SessionID(), path, state.CommitID(commitID))
 	if err != nil {
 		writePathError(w, err, path)
 		return
@@ -533,9 +678,30 @@ func (h *Handler) handleVersion(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-func (h *Handler) handleRestore(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handleDiff(w http.ResponseWriter, r *http.Request) {
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
 	path := "/" + r.PathValue("path")
-	if err := h.vfs.ValidateWorkspacePath(path); err != nil {
+	result, err := workspace.Diff(path, r.URL.Query().Get("from"), r.URL.Query().Get("to"))
+	if err != nil {
+		writePathError(w, err, path)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace": workspace.SessionID(),
+		"result":    result,
+	})
+}
+
+func (h *Handler) handleRestore(w http.ResponseWriter, r *http.Request) {
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
+	path := "/" + r.PathValue("path")
+	if err := workspace.ValidateWorkspacePath(path); err != nil {
 		writePathError(w, err, path)
 		return
 	}
@@ -563,22 +729,40 @@ func (h *Handler) handleRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sourceCommit, err := resolveRestoreCommit(h.engine, h.vfs.SessionID(), path, req.Commit, headValue)
+	sourceCommit, err := resolveRestoreCommit(h.engine, workspace.SessionID(), path, req.Commit, headValue)
 	if err != nil {
 		writePathError(w, err, path)
 		return
 	}
 
-	restoredCommit, bytes, err := h.engine.Restore(h.vfs.SessionID(), path, sourceCommit)
+	restoredCommit, bytes, err := h.engine.Restore(workspace.SessionID(), path, sourceCommit)
 	if err != nil {
 		writePathError(w, err, path)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace":       workspace.SessionID(),
 		"path":            path,
 		"source_commit":   sourceCommit,
 		"restored_commit": restoredCommit,
 		"bytes":           bytes,
+	})
+}
+
+func (h *Handler) handleSubagentStatus(w http.ResponseWriter, r *http.Request) {
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
+	path := "/" + r.PathValue("path")
+	data, err := workspace.Read(path)
+	if err != nil {
+		writePathError(w, err, path)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace": workspace.SessionID(),
+		"status":    subagent.Parse(path, data),
 	})
 }
 
@@ -593,6 +777,17 @@ func parseLimit(r *http.Request, fallback int) int {
 		return maxQueryLimit
 	}
 	return limit
+}
+
+func parseTimeoutMS(raw string, fallback int) (time.Duration, error) {
+	if strings.TrimSpace(raw) == "" {
+		return time.Duration(fallback) * time.Millisecond, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("timeout_ms must be >= 0")
+	}
+	return time.Duration(n) * time.Millisecond, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -615,12 +810,26 @@ func writeText(w http.ResponseWriter, status int, body string) {
 	_, _ = io.WriteString(w, body)
 }
 
+func (h *Handler) requestWorkspace(w http.ResponseWriter, r *http.Request) (*vfs.VFS, bool) {
+	workspaceID := state.NormalizeWorkspaceID(r.Header.Get(workspaceHeader))
+	if err := state.ValidateWorkspaceID(workspaceID); err != nil {
+		writeErrorPayload(w, http.StatusBadRequest, "invalid_workspace", err.Error(), map[string]any{
+			"workspace": workspaceID,
+			"header":    workspaceHeader,
+		})
+		return nil, false
+	}
+	return h.vfs.WithSession(workspaceID), true
+}
+
 func writeActionError(w http.ResponseWriter, err error, details map[string]any) {
 	switch {
 	case errors.Is(err, action.ErrDenied):
 		writeErrorPayload(w, http.StatusForbidden, "denied", err.Error(), details)
 	case errors.Is(err, state.ErrPathInvalid):
 		writeErrorPayload(w, http.StatusBadRequest, "invalid_path", err.Error(), details)
+	case errors.Is(err, state.ErrWorkspaceInvalid):
+		writeErrorPayload(w, http.StatusBadRequest, "invalid_workspace", err.Error(), details)
 	case errors.Is(err, action.ErrInvalid):
 		writeErrorPayload(w, http.StatusBadRequest, "invalid_request", err.Error(), details)
 	case errors.Is(err, state.ErrNotFound):
@@ -637,6 +846,8 @@ func writePathError(w http.ResponseWriter, err error, path string) {
 		writeErrorPayload(w, http.StatusNotFound, "not_found", "path does not exist", details)
 	case errors.Is(err, state.ErrPathInvalid):
 		writeErrorPayload(w, http.StatusBadRequest, "invalid_path", err.Error(), details)
+	case errors.Is(err, state.ErrWorkspaceInvalid):
+		writeErrorPayload(w, http.StatusBadRequest, "invalid_workspace", err.Error(), details)
 	default:
 		writeErrorPayload(w, http.StatusInternalServerError, "internal", err.Error(), details)
 	}

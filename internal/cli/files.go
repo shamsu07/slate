@@ -156,12 +156,16 @@ func init() {
 }
 
 func openWorkspace(cfg config.Config) (*state.Engine, *vfs.VFS, error) {
+	workspaceID := state.NormalizeWorkspaceID(cfgWorkspace)
+	if err := state.ValidateWorkspaceID(workspaceID); err != nil {
+		return nil, nil, err
+	}
 	engine, err := state.Open(cfg.DBPath())
 	if err != nil {
 		return nil, nil, fmt.Errorf("opening database: %w", err)
 	}
 	mem := memory.New(engine)
-	workspace := vfs.New(engine, "base", map[string]provider.Provider{
+	workspace := vfs.New(engine, workspaceID, map[string]provider.Provider{
 		mem.Prefix(): mem,
 	})
 	return engine, workspace, nil

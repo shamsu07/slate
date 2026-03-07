@@ -20,6 +20,7 @@ const (
 
 type Config struct {
 	SlateDir         string       `json:"slate_dir"`
+	MountEnabled     bool         `json:"mount_enabled,omitempty"`
 	MountPoint       string       `json:"mount_point"`
 	WebDAVPort       int          `json:"webdav_port"`
 	AllowHTTPActions bool         `json:"allow_http_actions,omitempty"`
@@ -51,9 +52,10 @@ func DefaultMountPointPath() string {
 
 func DefaultConfig() Config {
 	return Config{
-		SlateDir:   DefaultSlateDir(),
-		MountPoint: DefaultMountPointPath(),
-		WebDAVPort: DefaultWebDAVPort,
+		SlateDir:     DefaultSlateDir(),
+		MountEnabled: false,
+		MountPoint:   DefaultMountPointPath(),
+		WebDAVPort:   DefaultWebDAVPort,
 	}
 }
 

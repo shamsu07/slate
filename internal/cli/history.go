@@ -31,7 +31,7 @@ var historyCmd = &cobra.Command{
 			return fmt.Errorf("reading history for %s: %w", args[0], err)
 		}
 
-		commits, err := engine.CommitLog("base", args[0], historyLimit)
+		commits, err := engine.CommitLog(workspace.SessionID(), args[0], historyLimit)
 		if err != nil {
 			return fmt.Errorf("reading history: %w", err)
 		}
@@ -42,7 +42,10 @@ var historyCmd = &cobra.Command{
 		}
 
 		if historyJSON {
-			return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"commits": commits})
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{
+				"workspace": workspace.SessionID(),
+				"commits":   commits,
+			})
 		}
 
 		for _, c := range commits {

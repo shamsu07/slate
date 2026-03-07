@@ -1,9 +1,11 @@
 package vfs
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shxms/slate/internal/provider"
 	"github.com/shxms/slate/internal/provider/memory"
@@ -84,6 +86,29 @@ func TestVFSWriteRead(t *testing.T) {
 	}
 	if string(data) != "hello" {
 		t.Fatalf("got %q, want %q", data, "hello")
+	}
+}
+
+func TestVFSWorkspaceIsolation(t *testing.T) {
+	v := newTestVFS(t)
+	agentA := v.WithSession("agent-a")
+	agentB := v.WithSession("agent-b")
+
+	if err := v.Write("/mem/shared.md", []byte("base")); err != nil {
+		t.Fatalf("base write: %v", err)
+	}
+	if err := agentA.Write("/mem/shared.md", []byte("agent-a")); err != nil {
+		t.Fatalf("agent-a write: %v", err)
+	}
+
+	if data, err := v.Read("/mem/shared.md"); err != nil || string(data) != "base" {
+		t.Fatalf("expected base content, got %q err=%v", data, err)
+	}
+	if data, err := agentA.Read("/mem/shared.md"); err != nil || string(data) != "agent-a" {
+		t.Fatalf("expected agent-a content, got %q err=%v", data, err)
+	}
+	if data, err := agentB.Read("/mem/shared.md"); err != nil || string(data) != "base" {
+		t.Fatalf("expected agent-b to inherit base content, got %q err=%v", data, err)
 	}
 }
 
@@ -261,6 +286,129 @@ func TestVFSHistoryRead(t *testing.T) {
 	}
 	if string(data) != "v1" {
 		t.Fatalf("got %q, want %q", data, "v1")
+	}
+}
+
+func TestVFSDiff(t *testing.T) {
+	v := newTestVFS(t)
+
+	if err := v.Write("/mem/diff.md", []byte("one\nsame\n")); err != nil {
+		t.Fatalf("write v1: %v", err)
+	}
+	if err := v.Write("/mem/diff.md", []byte("two\nsame\n")); err != nil {
+		t.Fatalf("write v2: %v", err)
+	}
+
+	result, err := v.Diff("/mem/diff.md", "HEAD~1", "HEAD")
+	if err != nil {
+		t.Fatalf("diff: %v", err)
+	}
+	if !strings.Contains(result.Diff, "-one") || !strings.Contains(result.Diff, "+two") {
+		t.Fatalf("unexpected diff output: %s", result.Diff)
+	}
+	if result.Degraded {
+		t.Fatal("did not expect degraded diff for small inputs")
+	}
+}
+
+func TestVFSDiffMarksDegradedForLargeInputs(t *testing.T) {
+	v := newTestVFS(t)
+
+	var from strings.Builder
+	var to strings.Builder
+	for i := 0; i < 2001; i++ {
+		from.WriteString("a-line\n")
+		to.WriteString("b-line\n")
+	}
+
+	if err := v.Write("/mem/diff-large.md", []byte(from.String())); err != nil {
+		t.Fatalf("write v1: %v", err)
+	}
+	if err := v.Write("/mem/diff-large.md", []byte(to.String())); err != nil {
+		t.Fatalf("write v2: %v", err)
+	}
+
+	result, err := v.Diff("/mem/diff-large.md", "HEAD~1", "HEAD")
+	if err != nil {
+		t.Fatalf("diff: %v", err)
+	}
+	if !result.Degraded {
+		t.Fatal("expected degraded diff flag for large inputs")
+	}
+}
+
+func TestVFSWaitForChange(t *testing.T) {
+	v := newTestVFS(t)
+
+	if err := v.Write("/mem/watch.md", []byte("v1")); err != nil {
+		t.Fatalf("write v1: %v", err)
+	}
+
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_ = v.Write("/mem/watch.md", []byte("v2"))
+	}()
+
+	snapshot, timedOut, err := v.WaitForChange(context.Background(), "/mem/watch.md", "", time.Second)
+	if err != nil {
+		t.Fatalf("wait for change: %v", err)
+	}
+	if timedOut {
+		t.Fatal("expected change before timeout")
+	}
+	if !snapshot.Exists || snapshot.CommitID == "" {
+		t.Fatalf("unexpected snapshot: %+v", snapshot)
+	}
+}
+
+func TestVFSWaitForChangeSinceDeleteCommitWaitsForRecreate(t *testing.T) {
+	v := newTestVFS(t)
+
+	if err := v.Write("/mem/watch-delete.md", []byte("v1")); err != nil {
+		t.Fatalf("write v1: %v", err)
+	}
+	deleteCommit, err := v.engine.Delete(v.sessionID, "/mem/watch-delete.md")
+	if err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_ = v.Write("/mem/watch-delete.md", []byte("v2"))
+	}()
+
+	start := time.Now()
+	snapshot, timedOut, err := v.WaitForChange(context.Background(), "/mem/watch-delete.md", string(deleteCommit), time.Second)
+	if err != nil {
+		t.Fatalf("wait for change: %v", err)
+	}
+	if timedOut {
+		t.Fatal("expected change before timeout")
+	}
+	if time.Since(start) < 100*time.Millisecond {
+		t.Fatalf("wait returned before the file changed: %+v", snapshot)
+	}
+	if !snapshot.Exists || snapshot.CommitID == deleteCommit {
+		t.Fatalf("expected recreated file snapshot, got %+v", snapshot)
+	}
+}
+
+func TestVFSWaitForChangeRejectsUnknownSinceCommit(t *testing.T) {
+	v := newTestVFS(t)
+
+	if err := v.Write("/mem/watch-invalid.md", []byte("v1")); err != nil {
+		t.Fatalf("write v1: %v", err)
+	}
+
+	_, _, err := v.WaitForChange(context.Background(), "/mem/watch-invalid.md", "missing-commit", time.Second)
+	if err == nil {
+		t.Fatal("expected error for unknown since_commit")
+	}
+	if !errors.Is(err, state.ErrPathInvalid) {
+		t.Fatalf("expected ErrPathInvalid, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "since_commit") {
+		t.Fatalf("expected since_commit detail, got %v", err)
 	}
 }
 

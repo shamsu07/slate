@@ -41,12 +41,12 @@ var restoreCmd = &cobra.Command{
 		if err := workspace.ValidateWorkspacePath(path); err != nil {
 			return fmt.Errorf("restoring %s: %w", path, err)
 		}
-		sourceCommit, err := resolveRestoreCommit(engine, path, restoreCommit, headValue)
+		sourceCommit, err := resolveRestoreCommit(engine, workspace.SessionID(), path, restoreCommit, headValue)
 		if err != nil {
 			return fmt.Errorf("resolving restore source: %w", err)
 		}
 
-		restoredCommit, bytes, err := engine.Restore("base", path, sourceCommit)
+		restoredCommit, bytes, err := engine.Restore(workspace.SessionID(), path, sourceCommit)
 		if err != nil {
 			return fmt.Errorf("restoring %s: %w", path, err)
 		}
@@ -61,14 +61,14 @@ func init() {
 	restoreCmd.Flags().StringVar(&restoreHead, "head", "", "restore from HEAD~N (0 means current HEAD)")
 }
 
-func resolveRestoreCommit(engine *state.Engine, path, commit string, head int) (state.CommitID, error) {
+func resolveRestoreCommit(engine *state.Engine, workspaceID, path, commit string, head int) (state.CommitID, error) {
 	if commit != "" {
 		return state.CommitID(commit), nil
 	}
 	if head < 0 {
 		return "", fmt.Errorf("missing restore source")
 	}
-	return engine.HeadMinusNForPath("base", path, head)
+	return engine.HeadMinusNForPath(workspaceID, path, head)
 }
 
 func parseRestoreHead(raw string) (int, bool, error) {

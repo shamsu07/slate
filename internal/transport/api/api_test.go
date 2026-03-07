@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/shxms/slate/internal/action"
 	"github.com/shxms/slate/internal/provider"
 	"github.com/shxms/slate/internal/provider/memory"
 	"github.com/shxms/slate/internal/state"
@@ -41,11 +43,19 @@ func newTestHandlerWithConfig(t *testing.T, cfg config.Config) (*Handler, *state
 
 func doReq(t *testing.T, h *Handler, method, path string, body string) *httptest.ResponseRecorder {
 	t.Helper()
+	return doReqWithHeaders(t, h, method, path, body, nil)
+}
+
+func doReqWithHeaders(t *testing.T, h *Handler, method, path string, body string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
 	var bodyReader io.Reader
 	if body != "" {
 		bodyReader = strings.NewReader(body)
 	}
 	req := httptest.NewRequest(method, path, bodyReader)
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	return w
@@ -94,6 +104,18 @@ func TestAPIHealth(t *testing.T) {
 	if m["mount_required"] != false {
 		t.Fatalf("expected mount_required=false, got %v", m["mount_required"])
 	}
+	if m["mount_enabled"] != false {
+		t.Fatalf("expected mount_enabled=false, got %v", m["mount_enabled"])
+	}
+	if m["workspace_root"] != "" {
+		t.Fatalf("expected empty workspace_root when mount is disabled, got %v", m["workspace_root"])
+	}
+	if m["workspace"] != "base" {
+		t.Fatalf("expected base workspace, got %v", m["workspace"])
+	}
+	if m["workspace_header"] != workspaceHeader {
+		t.Fatalf("unexpected workspace_header: %v", m["workspace_header"])
+	}
 	if m["pid"].(float64) <= 0 {
 		t.Fatalf("expected positive pid, got %v", m["pid"])
 	}
@@ -101,6 +123,20 @@ func TestAPIHealth(t *testing.T) {
 	allowed := policy["allowed_exec_commands"].([]any)
 	if len(allowed) != 1 || allowed[0] != "go" {
 		t.Fatalf("unexpected action policy commands: %v", allowed)
+	}
+}
+
+func TestAPIHealthIgnoresInvalidWorkspaceHeader(t *testing.T) {
+	h, _ := newTestHandler(t)
+	w := doReqWithHeaders(t, h, "GET", "/_api/v1/health", "", map[string]string{
+		workspaceHeader: "!!!invalid!!!",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["workspace"] != state.BaseWorkspaceID {
+		t.Fatalf("expected base workspace, got %v", m["workspace"])
 	}
 }
 
@@ -119,6 +155,10 @@ func TestAPIDiscovery(t *testing.T) {
 	}
 	if m["help_path"] != "/_api/v1/help" {
 		t.Fatalf("unexpected help_path: %v", m["help_path"])
+	}
+	workspace := m["workspace"].(map[string]any)
+	if workspace["header"] != workspaceHeader {
+		t.Fatalf("unexpected workspace header contract: %v", workspace)
 	}
 
 	actionsRoot := m["actions"].(map[string]any)
@@ -155,9 +195,22 @@ func TestAPIDiscovery(t *testing.T) {
 	if search["path"] != "/_api/v1/search/{path...}" {
 		t.Fatalf("unexpected search path: %v", search["path"])
 	}
+	watch := files["watch"].(map[string]any)
+	if watch["path"] != "/_api/v1/watch/{path...}" {
+		t.Fatalf("unexpected watch path: %v", watch["path"])
+	}
+	diff := files["diff"].(map[string]any)
+	if diff["path"] != "/_api/v1/diff/{path...}" {
+		t.Fatalf("unexpected diff path: %v", diff["path"])
+	}
 	restore := files["restore"].(map[string]any)
 	if restore["path"] != "/_api/v1/restore/{path...}" {
 		t.Fatalf("unexpected restore path: %v", restore["path"])
+	}
+	subagentRoot := m["subagent"].(map[string]any)
+	status := subagentRoot["status"].(map[string]any)
+	if status["path"] != "/_api/v1/subagent/status/{path...}" {
+		t.Fatalf("unexpected subagent status path: %v", status["path"])
 	}
 }
 
@@ -182,6 +235,9 @@ func TestAPIHelp(t *testing.T) {
 	}
 	if !strings.Contains(body, "/_api/v1/search/{path...}?q=QUERY") {
 		t.Fatalf("missing search in help body: %q", body)
+	}
+	if !strings.Contains(body, workspaceHeader) {
+		t.Fatalf("missing workspace header guidance in help body: %q", body)
 	}
 	if !strings.Contains(body, "action-shaped equivalents") {
 		t.Fatalf("missing action/files note in help body: %q", body)
@@ -250,6 +306,32 @@ func TestAPIPutGetFile(t *testing.T) {
 	}
 	if w.Body.String() != "hello world" {
 		t.Fatalf("got %q, want %q", w.Body.String(), "hello world")
+	}
+}
+
+func TestAPIWorkspaceIsolation(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	w := doReq(t, h, "PUT", "/_api/v1/files/mem/shared.md", "base")
+	if w.Code != http.StatusOK {
+		t.Fatalf("base write status %d: %s", w.Code, w.Body.String())
+	}
+	w = doReqWithHeaders(t, h, "PUT", "/_api/v1/files/mem/shared.md", "agent-a", map[string]string{
+		workspaceHeader: "agent-a",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("workspace write status %d: %s", w.Code, w.Body.String())
+	}
+
+	w = doReq(t, h, "GET", "/_api/v1/files/mem/shared.md", "")
+	if w.Body.String() != "base" {
+		t.Fatalf("expected base content, got %q", w.Body.String())
+	}
+	w = doReqWithHeaders(t, h, "GET", "/_api/v1/files/mem/shared.md", "", map[string]string{
+		workspaceHeader: "agent-a",
+	})
+	if w.Body.String() != "agent-a" {
+		t.Fatalf("expected workspace content, got %q", w.Body.String())
 	}
 }
 
@@ -471,6 +553,80 @@ func TestAPIRestoreByCommit(t *testing.T) {
 	}
 }
 
+func TestAPIDiff(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/diff.md", "one\nsame\n")
+	doReq(t, h, "PUT", "/_api/v1/files/mem/diff.md", "two\nsame\n")
+
+	w := doReq(t, h, "GET", "/_api/v1/diff/mem/diff.md?from=HEAD~1&to=HEAD", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("diff status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	result := m["result"].(map[string]any)
+	diff := result["diff"].(string)
+	if !strings.Contains(diff, "-one") || !strings.Contains(diff, "+two") {
+		t.Fatalf("expected diff body, got %s", diff)
+	}
+}
+
+func TestAPIWatch(t *testing.T) {
+	h, e := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/watch.md", "v1")
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_, _ = e.Write("base", "/mem/watch.md", []byte("v2"))
+	}()
+
+	w := doReq(t, h, "GET", "/_api/v1/watch/mem/watch.md?timeout_ms=1000", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("watch status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["timed_out"] != false {
+		t.Fatalf("expected timed_out=false, got %v", m["timed_out"])
+	}
+	snapshot := m["snapshot"].(map[string]any)
+	if snapshot["commit_id"] == "" {
+		t.Fatalf("expected commit_id in snapshot, got %v", snapshot)
+	}
+}
+
+func TestAPIWatchRejectsUnknownSinceCommit(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/watch-invalid.md", "v1")
+
+	w := doReq(t, h, "GET", "/_api/v1/watch/mem/watch-invalid.md?since_commit=missing-commit&timeout_ms=1000", "")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["error"] != "invalid_path" {
+		t.Fatalf("expected invalid_path, got %v", m["error"])
+	}
+}
+
+func TestAPISubagentStatus(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/session/worker.md", "status: complete\nsummary: done\n")
+	w := doReq(t, h, "GET", "/_api/v1/subagent/status/mem/session/worker.md", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("subagent status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	status := m["status"].(map[string]any)
+	if status["status"] != "complete" {
+		t.Fatalf("expected complete status, got %v", status["status"])
+	}
+	if status["is_complete"] != true {
+		t.Fatalf("expected is_complete=true, got %v", status["is_complete"])
+	}
+}
+
 func TestAPIRestoreRequiresOneSelector(t *testing.T) {
 	h, _ := newTestHandler(t)
 
@@ -544,6 +700,36 @@ func TestAPIActionExecDeniedByPolicy(t *testing.T) {
 	m := decodeJSON(t, w)
 	if m["error"] != "denied" {
 		t.Fatalf("expected denied error, got %v", m["error"])
+	}
+}
+
+func TestAPIActionExecUsesInjectedService(t *testing.T) {
+	e, err := state.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+	t.Cleanup(func() { e.Close() })
+
+	mem := memory.New(e)
+	providers := map[string]provider.Provider{
+		mem.Prefix(): mem,
+	}
+	v := vfs.New(e, "base", providers)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	handlerCfg := config.DefaultConfig()
+	handlerCfg.ActionPolicy = config.ActionPolicy{
+		AllowedExecCommands: []string{"git"},
+	}
+	actionCfg := config.DefaultConfig()
+	actionCfg.ActionPolicy = config.ActionPolicy{
+		AllowedExecCommands: []string{"go"},
+	}
+
+	h := NewWithDependencies(v, e, handlerCfg, action.New(actionCfg, v, e), logger)
+	w := doReq(t, h, "POST", "/_api/v1/actions/exec", `{"command":"go","args":["env","GOOS"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected injected action service to allow exec, got %d: %s", w.Code, w.Body.String())
 	}
 }
 

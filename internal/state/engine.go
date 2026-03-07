@@ -89,6 +89,10 @@ func (e *Engine) Close() error {
 }
 
 func (e *Engine) Read(sessionID, path string) ([]byte, error) {
+	sessionID, err := normalizeAndValidateWorkspaceID(sessionID)
+	if err != nil {
+		return nil, err
+	}
 	if err := e.beginRead(); err != nil {
 		return nil, err
 	}
@@ -96,7 +100,7 @@ func (e *Engine) Read(sessionID, path string) ([]byte, error) {
 
 	var content []byte
 	var op string
-	err := e.reader.QueryRow(`
+	err = e.reader.QueryRow(`
 		SELECT fe.content, c.op FROM file_entries fe
 		JOIN commits c ON fe.commit_id = c.id
 		WHERE fe.path = ? AND fe.session_id IN (?, 'base')
@@ -117,6 +121,10 @@ func (e *Engine) Read(sessionID, path string) ([]byte, error) {
 }
 
 func (e *Engine) Write(sessionID, path string, data []byte) (CommitID, error) {
+	sessionID, err := normalizeAndValidateWorkspaceID(sessionID)
+	if err != nil {
+		return "", err
+	}
 	if err := e.beginWrite(); err != nil {
 		return "", err
 	}
@@ -127,6 +135,9 @@ func (e *Engine) Write(sessionID, path string, data []byte) (CommitID, error) {
 		return "", err
 	}
 	defer tx.Rollback()
+	if err := ensureSession(tx, sessionID); err != nil {
+		return "", err
+	}
 
 	now := time.Now().UTC()
 	parentID, err := latestCommitID(tx, sessionID, path)
@@ -151,6 +162,10 @@ func (e *Engine) Write(sessionID, path string, data []byte) (CommitID, error) {
 }
 
 func (e *Engine) Delete(sessionID, path string) (CommitID, error) {
+	sessionID, err := normalizeAndValidateWorkspaceID(sessionID)
+	if err != nil {
+		return "", err
+	}
 	if err := e.beginWrite(); err != nil {
 		return "", err
 	}
@@ -161,6 +176,9 @@ func (e *Engine) Delete(sessionID, path string) (CommitID, error) {
 		return "", err
 	}
 	defer tx.Rollback()
+	if err := ensureSession(tx, sessionID); err != nil {
+		return "", err
+	}
 
 	now := time.Now().UTC()
 	parentID, err := latestCommitID(tx, sessionID, path)
@@ -186,6 +204,10 @@ func (e *Engine) Delete(sessionID, path string) (CommitID, error) {
 }
 
 func (e *Engine) List(sessionID, dirPath string) ([]DirEntry, error) {
+	sessionID, err := normalizeAndValidateWorkspaceID(sessionID)
+	if err != nil {
+		return nil, err
+	}
 	if err := e.beginRead(); err != nil {
 		return nil, err
 	}
@@ -252,6 +274,10 @@ func (e *Engine) List(sessionID, dirPath string) ([]DirEntry, error) {
 }
 
 func (e *Engine) Stat(sessionID, path string) (*FileMeta, error) {
+	sessionID, err := normalizeAndValidateWorkspaceID(sessionID)
+	if err != nil {
+		return nil, err
+	}
 	if err := e.beginRead(); err != nil {
 		return nil, err
 	}
@@ -259,7 +285,7 @@ func (e *Engine) Stat(sessionID, path string) (*FileMeta, error) {
 
 	var meta FileMeta
 	var op string
-	err := e.reader.QueryRow(`
+	err = e.reader.QueryRow(`
 		SELECT fe.path, fe.size, fe.created_at, fe.commit_id, c.op, c.timestamp
 		FROM file_entries fe
 		JOIN commits c ON fe.commit_id = c.id
@@ -281,6 +307,10 @@ func (e *Engine) Stat(sessionID, path string) (*FileMeta, error) {
 }
 
 func (e *Engine) CommitLog(sessionID, path string, limit int) ([]Commit, error) {
+	sessionID, err := normalizeAndValidateWorkspaceID(sessionID)
+	if err != nil {
+		return nil, err
+	}
 	if err := e.beginRead(); err != nil {
 		return nil, err
 	}
@@ -311,6 +341,10 @@ func (e *Engine) CommitLog(sessionID, path string, limit int) ([]Commit, error) 
 }
 
 func (e *Engine) ReadAt(sessionID, path string, commitID CommitID) ([]byte, error) {
+	sessionID, err := normalizeAndValidateWorkspaceID(sessionID)
+	if err != nil {
+		return nil, err
+	}
 	if err := e.beginRead(); err != nil {
 		return nil, err
 	}
@@ -318,11 +352,11 @@ func (e *Engine) ReadAt(sessionID, path string, commitID CommitID) ([]byte, erro
 
 	var content []byte
 	var op string
-	err := e.reader.QueryRow(`
+	err = e.reader.QueryRow(`
 		SELECT fe.content, c.op FROM file_entries fe
 		JOIN commits c ON fe.commit_id = c.id
-		WHERE fe.commit_id = ? AND fe.path = ?`,
-		commitID, path,
+		WHERE fe.commit_id = ? AND fe.path = ? AND c.session_id IN (?, 'base')`,
+		commitID, path, sessionID,
 	).Scan(&content, &op)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -337,6 +371,10 @@ func (e *Engine) ReadAt(sessionID, path string, commitID CommitID) ([]byte, erro
 }
 
 func (e *Engine) Restore(sessionID, path string, commitID CommitID) (CommitID, int, error) {
+	sessionID, err := normalizeAndValidateWorkspaceID(sessionID)
+	if err != nil {
+		return "", 0, err
+	}
 	data, err := e.ReadAt(sessionID, path, commitID)
 	if err != nil {
 		return "", 0, err
@@ -349,13 +387,17 @@ func (e *Engine) Restore(sessionID, path string, commitID CommitID) (CommitID, i
 }
 
 func (e *Engine) HeadMinusNForPath(sessionID, path string, n int) (CommitID, error) {
+	sessionID, err := normalizeAndValidateWorkspaceID(sessionID)
+	if err != nil {
+		return "", err
+	}
 	if err := e.beginRead(); err != nil {
 		return "", err
 	}
 	defer e.endRead()
 
 	var id string
-	err := e.reader.QueryRow(`
+	err = e.reader.QueryRow(`
 		SELECT id FROM commits
 		WHERE path = ? AND session_id IN (?, 'base')
 		ORDER BY timestamp DESC
@@ -394,6 +436,10 @@ type Stats struct {
 }
 
 func (e *Engine) GetStats(sessionID string) (Stats, error) {
+	sessionID, err := normalizeAndValidateWorkspaceID(sessionID)
+	if err != nil {
+		return Stats{}, err
+	}
 	if err := e.beginRead(); err != nil {
 		return Stats{}, err
 	}

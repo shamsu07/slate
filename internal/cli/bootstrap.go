@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/shxms/slate/internal/state"
 	"github.com/shxms/slate/pkg/config"
 	"github.com/spf13/cobra"
 )
@@ -27,7 +28,13 @@ var bootstrapSubagentCmd = &cobra.Command{
 			return fmt.Errorf("loading config: %w", err)
 		}
 
-		slateCmd := bootstrapSlateCommand(cfg.SlateDir)
+		workspaceID := state.NormalizeWorkspaceID(cfgWorkspace)
+		if err := state.ValidateWorkspaceID(workspaceID); err != nil {
+			return err
+		}
+
+		slateCmd := slateCommand(cfg.SlateDir, workspaceID)
+		apiURL := preferredDaemonURL(cfg)
 		progressPath := bootstrapProgressPath
 		if strings.TrimSpace(progressPath) == "" {
 			progressPath = "/mem/session/subagents/progress.md"
@@ -63,7 +70,7 @@ var bootstrapSubagentCmd = &cobra.Command{
 		body.WriteString("result_path: /mem/session/results/<name>.md\n")
 		body.WriteString("EOF\n")
 		body.WriteString("\nOptional exec action via the local API:\n")
-		fmt.Fprintf(&body, "- curl -X POST http://127.0.0.1:%d/_api/v1/actions/exec \\\n", cfg.WebDAVPort)
+		fmt.Fprintf(&body, "- curl -X POST %s/_api/v1/actions/exec \\\n", apiURL)
 		body.WriteString("    -H 'Content-Type: application/json' \\\n")
 		body.WriteString("    -d '{\"command\":\"go\",\"args\":[\"test\",\"./...\"]}'\n")
 		body.WriteString("\nIf /mem/CLAUDE.md exists in this workspace, read it before making changes.\n")
@@ -77,11 +84,4 @@ func init() {
 	bootstrapSubagentCmd.Flags().StringVar(&bootstrapProgressPath, "progress", "/mem/session/subagents/progress.md", "Slate path where the subagent should write progress")
 	bootstrapSubagentCmd.Flags().StringSliceVar(&bootstrapContextPaths, "context", nil, "Slate paths the subagent should read before working")
 	bootstrapCmd.AddCommand(bootstrapSubagentCmd)
-}
-
-func bootstrapSlateCommand(slateDir string) string {
-	if slateDir == "" {
-		return "slate"
-	}
-	return fmt.Sprintf("slate --slate-dir %q", slateDir)
 }

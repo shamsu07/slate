@@ -64,6 +64,14 @@ func New(engine *state.Engine, sessionID string, providers map[string]provider.P
 
 func (v *VFS) SessionID() string { return v.sessionID }
 
+func (v *VFS) WithSession(sessionID string) *VFS {
+	return &VFS{
+		providers: v.providers,
+		engine:    v.engine,
+		sessionID: sessionID,
+	}
+}
+
 func (v *VFS) ValidateWorkspacePath(path string) error {
 	path = cleanPath(path)
 	if err := validatePath(path); err != nil {

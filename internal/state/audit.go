@@ -29,15 +29,20 @@ type AuditEvent struct {
 }
 
 func (e *Engine) RecordAction(log ActionLog) error {
+	workspaceID, err := normalizeAndValidateWorkspaceID(log.SessionID)
+	if err != nil {
+		return err
+	}
 	if err := e.beginWrite(); err != nil {
 		return err
 	}
 	defer e.endWrite()
 
-	if log.SessionID == "" {
-		log.SessionID = "base"
+	log.SessionID = workspaceID
+	if err := ensureSession(e.writer, log.SessionID); err != nil {
+		return err
 	}
-	_, err := e.writer.Exec(`
+	_, err = e.writer.Exec(`
 		INSERT INTO action_logs (
 			session_id, action_type, target, status,
 			input_json, output_json, error_text,
@@ -58,6 +63,10 @@ func (e *Engine) RecordAction(log ActionLog) error {
 }
 
 func (e *Engine) ListActionLogs(sessionID string, limit int) ([]ActionLog, error) {
+	sessionID, err := normalizeAndValidateWorkspaceID(sessionID)
+	if err != nil {
+		return nil, err
+	}
 	if err := e.beginRead(); err != nil {
 		return nil, err
 	}
@@ -100,6 +109,10 @@ func (e *Engine) ListActionLogs(sessionID string, limit int) ([]ActionLog, error
 }
 
 func (e *Engine) ListAudit(sessionID string, limit int) ([]AuditEvent, error) {
+	sessionID, err := normalizeAndValidateWorkspaceID(sessionID)
+	if err != nil {
+		return nil, err
+	}
 	commits, err := e.recentCommits(sessionID, limit)
 	if err != nil {
 		return nil, err
