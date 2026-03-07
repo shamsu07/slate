@@ -18,7 +18,7 @@ type doctorCheck struct {
 var doctorCmd = &cobra.Command{
 	Use:     "doctor",
 	Short:   "Diagnose local Slate readiness and next steps",
-	Example: "  slate doctor\n  slate --slate-dir /tmp/slate-dev doctor",
+	Example: "  slate doctor\n  slate --slate-dir /tmp/slate-dev doctor\n  slate ls /mem",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := config.Load(cfgSlateDir)
 		if err != nil {
@@ -160,7 +160,7 @@ func doctorAPICheck(out statusOutput) doctorCheck {
 		return doctorCheck{
 			level:  "INFO",
 			label:  "api",
-			detail: "start the daemon to enable HTTP and WebDAV access",
+			detail: "start the daemon to enable HTTP API and optional WebDAV access; direct CLI file commands work without it",
 		}
 	}
 }
@@ -241,7 +241,7 @@ func doctorStorageCheck(out statusOutput) doctorCheck {
 		return doctorCheck{
 			level:  "INFO",
 			label:  "storage",
-			detail: "config and database have not been initialized yet",
+			detail: "config and database have not been initialized yet; direct CLI file commands will create them on first use",
 		}
 	}
 }
@@ -253,11 +253,12 @@ func doctorNextSteps(cfg config.Config, out statusOutput) []string {
 	}
 	switch {
 	case !out.Running:
-		steps = append(steps, fmt.Sprintf("Start the daemon: %s daemon", slateCommand(cfg.SlateDir, "")))
+		steps = append(steps, fmt.Sprintf("Direct CLI file commands auto-initialize local state: %s ls /mem", slateCommand(cfg.SlateDir, "")))
+		steps = append(steps, fmt.Sprintf("Start the daemon only if you need the HTTP API or optional WebDAV mount: %s daemon", slateCommand(cfg.SlateDir, "")))
 		if !fileExists(out.ConfigPath) || !fileExists(out.DBPath) {
-			steps = append(steps, fmt.Sprintf("Or initialize local state first: %s init", slateCommand(cfg.SlateDir, "")))
+			steps = append(steps, fmt.Sprintf("If you want to bootstrap storage explicitly instead, run: %s init", slateCommand(cfg.SlateDir, "")))
 		}
-		steps = append(steps, "Use direct CLI paths like /mem/... when the mount is unavailable")
+		steps = append(steps, "Use /mem/... paths with the CLI even when the daemon is stopped")
 	case out.Running && !out.Reachable:
 		steps = append(steps, fmt.Sprintf("The daemon process exists but the API is not responding at %s", out.HealthPath))
 		steps = append(steps, fmt.Sprintf("Inspect logs or restart cleanly: %s stop", slateCommand(cfg.SlateDir, "")))

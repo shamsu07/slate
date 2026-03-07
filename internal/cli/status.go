@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/shxms/slate/pkg/config"
 	"github.com/spf13/cobra"
@@ -38,10 +39,20 @@ type statusOutput struct {
 }
 
 var statusCmd = &cobra.Command{
-	Use:     "status",
-	Short:   "Show slate daemon status",
-	Long:    "Show whether the daemon process exists, whether status.json is present, and whether the local HTTP API is reachable.",
-	Example: "  slate status --json\n  slate --slate-dir /tmp/slate-dev status",
+	Use:   "status",
+	Short: "Show Slate daemon status",
+	Long: strings.TrimSpace(`
+Show whether the daemon process exists, whether status.json is present, and whether
+the local HTTP API is reachable.
+
+Direct CLI file commands use /mem/... paths without the daemon. Start the daemon only
+when you need the HTTP API or the optional WebDAV mount.
+`),
+	Example: strings.Join([]string{
+		"  slate status --json",
+		"  slate --slate-dir /tmp/slate-dev status",
+		"  slate ls /mem",
+	}, "\n"),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := config.Load(cfgSlateDir)
 		if err != nil {
@@ -73,6 +84,7 @@ func printStatus(cmd *cobra.Command, out statusOutput) error {
 	if !out.Running {
 		fmt.Fprintln(cmd.OutOrStdout(), "Slate daemon is not running")
 		fmt.Fprintf(cmd.OutOrStdout(), "  Data:      %s\n", out.SlateDir)
+		fmt.Fprintln(cmd.OutOrStdout(), "  Direct:    CLI file commands still work and auto-initialize local storage")
 		return nil
 	}
 

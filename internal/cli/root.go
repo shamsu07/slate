@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"strings"
+
 	"github.com/shxms/slate/internal/state"
 	"github.com/shxms/slate/pkg/config"
 	"github.com/spf13/cobra"
@@ -11,8 +13,20 @@ var cfgWorkspace string
 
 var rootCmd = &cobra.Command{
 	Use:   "slate",
-	Short: "Agentic filesystem — virtual filesystem for AI agents",
-	Long:  "Slate provides a local, versioned workspace where AI agents interact through normal file paths, direct CLI file commands, or a small local API.",
+	Short: "Local context runtime for coding agents",
+	Long: strings.TrimSpace(`
+Slate provides a local, versioned workspace where agents use /mem/... paths through
+direct CLI file commands, the local HTTP API, or the optional WebDAV mount.
+
+Direct CLI file commands auto-initialize local storage on first use. Start the daemon
+only when you need the HTTP API or the optional mount.
+`),
+	Example: strings.Join([]string{
+		"  slate ls /mem",
+		"  slate write /mem/plan.md 'next step'",
+		"  slate daemon",
+		"  slate --workspace worker-1 ls /mem",
+	}, "\n"),
 }
 
 func init() {

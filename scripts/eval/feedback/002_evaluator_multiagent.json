@@ -1,0 +1,21 @@
+{
+  "score": 8,
+  "coordination_worked": true,
+  "workspace_isolation_clear": true,
+  "how_you_found_workspace_feature": "Top-level ./slate --help exposed the global --workspace flag. QUICKSTART.md covered basic CLI usage but did not mention named workspaces.",
+  "friction_points": [
+    "QUICKSTART.md does not mention named workspaces, so the core multi-agent isolation feature was discovered from help text rather than the one-page guide.",
+    "The subagent commands are discoverable, but the exact status-file convention was not obvious from subagent --help alone; bootstrap subagent was the first place that made the pattern concrete.",
+    "A fresh isolated Slate directory needed an explicit slate init before coordination could start.",
+    "history shows abbreviated commit IDs, but watch --since-commit rejected the short ID, so that handoff between commands is not very clear."
+  ],
+  "what_worked": [
+    "The global --workspace flag made coordinator and worker state separation straightforward on every CLI command.",
+    "bootstrap subagent generated a usable delegated-agent handoff with the right status-file path and context-file pattern.",
+    "subagent list --json and subagent status --json gave the coordinator a structured way to rediscover worker completion without scraping prose.",
+    "Worker-local /mem/CLAUDE.md plus simple ls/read/write commands were enough for the simulated subagent to find its task from Slate alone."
+  ],
+  "missing_feature": "A first-class task or inbox/outbox primitive that links workspace, task spec, status, and result path without relying on free-form markdown conventions.",
+  "biggest_fix": "Add an explicit delegated-task workflow to the CLI, for example a create-task/delegate command that creates the worker workspace records and a corresponding discover-task flow for the subagent.",
+  "raw_notes": "I used an isolated Slate dir with two named workspaces, coordinator and worker-1. The coordinator wrote its brief and plan in its own workspace, then seeded worker-1 with a worker-local plan, bootstrap note, and canonical status file under /mem/session/subagents/worker-1.md. The simulated worker listed and read only its own Slate files, wrote /mem/session/results/worker-1.md, and marked the status file complete. The coordinator then rediscovered that through slate subagent list --json and slate subagent status --json, read the worker result, and wrote /mem/session/final-summary.md in the coordinator workspace. The coordination pattern is usable today, but it still depends on conventions more than on a first-class task object."
+}

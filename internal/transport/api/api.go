@@ -100,6 +100,7 @@ func (h *Handler) registerRoutes() {
 	h.mux.HandleFunc("GET /_api/v1/version/{path...}", h.handleVersion)
 	h.mux.HandleFunc("GET /_api/v1/diff/{path...}", h.handleDiff)
 	h.mux.HandleFunc("POST /_api/v1/restore/{path...}", h.handleRestore)
+	h.mux.HandleFunc("GET /_api/v1/subagent/list", h.handleSubagentList)
 	h.mux.HandleFunc("GET /_api/v1/subagent/status/{path...}", h.handleSubagentStatus)
 }
 
@@ -253,6 +254,14 @@ func (h *Handler) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 			},
 		},
 		"subagent": map[string]any{
+			"list": map[string]any{
+				"method":      http.MethodGet,
+				"path":        "/_api/v1/subagent/list",
+				"description": "List explicit delegated-agent status files across the visible workspace scope",
+				"query": map[string]any{
+					"root": "optional Slate root; default /mem/session expands to the canonical subagent status roots",
+				},
+			},
 			"status": map[string]any{
 				"method":      http.MethodGet,
 				"path":        "/_api/v1/subagent/status/{path...}",
@@ -310,7 +319,12 @@ Audit:
 - GET /_api/v1/actions/logs
 
 Subagents:
+- GET /_api/v1/subagent/list?root=/mem/session
 - GET /_api/v1/subagent/status/{path...}
+
+Subagent list scope:
+- base workspace requests list explicit status files across all known workspaces
+- non-base workspace requests list explicit status files only within that workspace
 
 Example:
 - curl -X PUT http://127.0.0.1:36587/_api/v1/files/mem/notes.md -d 'hello'
@@ -746,6 +760,34 @@ func (h *Handler) handleRestore(w http.ResponseWriter, r *http.Request) {
 		"source_commit":   sourceCommit,
 		"restored_commit": restoredCommit,
 		"bytes":           bytes,
+	})
+}
+
+func (h *Handler) handleSubagentList(w http.ResponseWriter, r *http.Request) {
+	workspace, ok := h.requestWorkspace(w, r)
+	if !ok {
+		return
+	}
+
+	root := r.URL.Query().Get("root")
+	entries, err := subagent.CollectListEntries(h.engine, workspace, root)
+	if err != nil {
+		if errors.Is(err, state.ErrPathInvalid) {
+			writeErrorPayload(w, http.StatusBadRequest, "invalid_path", err.Error(), map[string]any{
+				"root": subagent.NormalizeListRoot(root),
+			})
+			return
+		}
+		writeErrorPayload(w, http.StatusInternalServerError, "internal", err.Error(), map[string]any{
+			"root": subagent.NormalizeListRoot(root),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace": workspace.SessionID(),
+		"root":      subagent.NormalizeListRoot(root),
+		"roots":     subagent.ListRoots(root),
+		"entries":   entries,
 	})
 }
 

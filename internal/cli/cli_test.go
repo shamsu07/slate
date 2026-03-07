@@ -58,7 +58,7 @@ func executeCmdWithInputErr(t *testing.T, input string, args ...string) (string,
 	watchJSON = false
 	subagentStatusJSON = false
 	subagentListJSON = false
-	subagentListRoot = defaultSubagentListRoot
+	subagentListRoot = "/mem/session"
 	restoreCommit = ""
 	restoreHead = ""
 	cfgSlateDir = ""
@@ -101,6 +101,9 @@ func TestStatusNotRunning(t *testing.T) {
 	if !strings.Contains(out, "not running") {
 		t.Fatalf("expected 'not running', got: %s", out)
 	}
+	if !strings.Contains(out, "auto-initialize local storage") {
+		t.Fatalf("expected direct CLI hint, got: %s", out)
+	}
 }
 
 func TestHistoryNoData(t *testing.T) {
@@ -142,6 +145,27 @@ func TestCLIReadWriteAndList(t *testing.T) {
 	lsOut := executeCmd(t, "ls", "--slate-dir", dir, "/mem")
 	if !strings.Contains(lsOut, "CLAUDE.md") || !strings.Contains(lsOut, "notes.md") {
 		t.Fatalf("unexpected ls output: %s", lsOut)
+	}
+}
+
+func TestCLICommandsAutoInitializeStorage(t *testing.T) {
+	dir := t.TempDir()
+
+	lsOut := executeCmd(t, "ls", "--slate-dir", dir, "/mem")
+	if !strings.Contains(lsOut, "CLAUDE.md") {
+		t.Fatalf("expected seeded CLAUDE.md after auto-init, got: %s", lsOut)
+	}
+
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/notes.md", "hello")
+
+	if got := executeCmd(t, "read", "--slate-dir", dir, "/mem/notes.md"); got != "hello" {
+		t.Fatalf("unexpected read output after auto-init: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "slate.db")); err != nil {
+		t.Fatalf("expected auto-init db, got: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "config.json")); err != nil {
+		t.Fatalf("expected auto-init config, got: %v", err)
 	}
 }
 
@@ -386,11 +410,14 @@ func TestDoctorNotRunning(t *testing.T) {
 	if !strings.Contains(out, "WARN daemon") || !strings.Contains(out, "not running") {
 		t.Fatalf("expected daemon warning, got: %s", out)
 	}
-	if !strings.Contains(out, slateCommand(dir, "")+" daemon") {
-		t.Fatalf("expected daemon start hint, got: %s", out)
+	if !strings.Contains(out, slateCommand(dir, "")+" ls /mem") {
+		t.Fatalf("expected direct CLI auto-init hint, got: %s", out)
 	}
-	if !strings.Contains(out, "Use direct CLI paths like /mem/... when the mount is unavailable") {
-		t.Fatalf("expected mountless CLI guidance, got: %s", out)
+	if !strings.Contains(out, "HTTP API or optional WebDAV mount") {
+		t.Fatalf("expected daemon-optional guidance, got: %s", out)
+	}
+	if !strings.Contains(out, "will create them on first use") {
+		t.Fatalf("expected storage auto-init guidance, got: %s", out)
 	}
 }
 
@@ -531,6 +558,31 @@ func TestBootstrapSubagentUsesLiveDaemonURL(t *testing.T) {
 	out := executeCmd(t, "bootstrap", "subagent", "--slate-dir", dir)
 	if !strings.Contains(out, server.URL+"/_api/v1/actions/exec") {
 		t.Fatalf("expected live daemon url in bootstrap output, got: %s", out)
+	}
+}
+
+func TestRootHelpHighlightsDirectCLIAndWorkspaceSelection(t *testing.T) {
+	out := executeCmd(t, "--help")
+
+	if !strings.Contains(out, "auto-initialize local storage on first use") {
+		t.Fatalf("expected auto-init help text, got: %s", out)
+	}
+	if !strings.Contains(out, "slate --workspace worker-1 ls /mem") {
+		t.Fatalf("expected workspace example in help, got: %s", out)
+	}
+}
+
+func TestSubagentHelpShowsStatusConvention(t *testing.T) {
+	out := executeCmd(t, "subagent", "--help")
+
+	if !strings.Contains(out, "status: pending|in_progress|blocked|complete") {
+		t.Fatalf("expected shared status convention in help, got: %s", out)
+	}
+	if !strings.Contains(out, "/mem/session/subagents") || !strings.Contains(out, "/mem/session/workers") {
+		t.Fatalf("expected canonical status roots in help, got: %s", out)
+	}
+	if !strings.Contains(out, "slate bootstrap subagent") {
+		t.Fatalf("expected bootstrap reference in help, got: %s", out)
 	}
 }
 

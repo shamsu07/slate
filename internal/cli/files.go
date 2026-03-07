@@ -160,9 +160,9 @@ func openWorkspace(cfg config.Config) (*state.Engine, *vfs.VFS, error) {
 	if err := state.ValidateWorkspaceID(workspaceID); err != nil {
 		return nil, nil, err
 	}
-	engine, err := state.Open(cfg.DBPath())
+	engine, err := openBootstrappedEngine(cfg)
 	if err != nil {
-		return nil, nil, fmt.Errorf("opening database: %w", err)
+		return nil, nil, err
 	}
 	mem := memory.New(engine)
 	workspace := vfs.New(engine, workspaceID, map[string]provider.Provider{

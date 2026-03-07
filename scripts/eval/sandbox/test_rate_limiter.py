@@ -78,6 +78,19 @@ class RateLimiterTests(unittest.TestCase):
         self.assertEqual(clock.sleep_calls, [0.5])
         self.assertAlmostEqual(clock.current, 0.5)
 
+    def test_acquire_waits_for_full_custom_burst_request(self) -> None:
+        clock = FakeClock()
+        limiter = RateLimiter(2, capacity=4, time_func=clock.now, sleep_func=clock.sleep)
+
+        for _ in range(4):
+            limiter.acquire()
+
+        limiter.acquire(4)
+
+        self.assertEqual(clock.sleep_calls, [2.0])
+        self.assertAlmostEqual(clock.current, 2.0)
+        self.assertFalse(limiter.try_acquire())
+
     def test_invalid_requests_raise_errors(self) -> None:
         clock = FakeClock()
         limiter = RateLimiter(2, time_func=clock.now, sleep_func=clock.sleep)
@@ -87,6 +100,13 @@ class RateLimiterTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             limiter.acquire(3)
+
+    def test_invalid_constructor_values_raise_errors(self) -> None:
+        with self.assertRaises(ValueError):
+            RateLimiter(0)
+
+        with self.assertRaises(ValueError):
+            RateLimiter(2, capacity=0)
 
 
 if __name__ == "__main__":

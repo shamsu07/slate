@@ -1,0 +1,6 @@
+{
+  "slate_dir": "./.slate-eval-multi",
+  "mount_point": "/home/shxms/slate",
+  "webdav_port": 36587,
+  "action_policy": {}
+}

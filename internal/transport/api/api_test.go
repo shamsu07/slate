@@ -208,6 +208,10 @@ func TestAPIDiscovery(t *testing.T) {
 		t.Fatalf("unexpected restore path: %v", restore["path"])
 	}
 	subagentRoot := m["subagent"].(map[string]any)
+	list := subagentRoot["list"].(map[string]any)
+	if list["path"] != "/_api/v1/subagent/list" {
+		t.Fatalf("unexpected subagent list path: %v", list["path"])
+	}
 	status := subagentRoot["status"].(map[string]any)
 	if status["path"] != "/_api/v1/subagent/status/{path...}" {
 		t.Fatalf("unexpected subagent status path: %v", status["path"])
@@ -241,6 +245,12 @@ func TestAPIHelp(t *testing.T) {
 	}
 	if !strings.Contains(body, "action-shaped equivalents") {
 		t.Fatalf("missing action/files note in help body: %q", body)
+	}
+	if !strings.Contains(body, "/_api/v1/subagent/list?root=/mem/session") {
+		t.Fatalf("missing subagent list in help body: %q", body)
+	}
+	if !strings.Contains(body, "all known workspaces") {
+		t.Fatalf("missing subagent list scope note in help body: %q", body)
 	}
 }
 
@@ -624,6 +634,79 @@ func TestAPISubagentStatus(t *testing.T) {
 	}
 	if status["is_complete"] != true {
 		t.Fatalf("expected is_complete=true, got %v", status["is_complete"])
+	}
+}
+
+func TestAPISubagentList(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/session/subagents/base.md", "status: pending\ntask: base\n")
+	doReqWithHeaders(t, h, "PUT", "/_api/v1/files/mem/session/subagents/a.md", "status: in_progress\ntask: alpha\n", map[string]string{
+		workspaceHeader: "agent-a",
+	})
+	doReqWithHeaders(t, h, "PUT", "/_api/v1/files/mem/session/workers/b.md", "status: complete\ntask: beta\n", map[string]string{
+		workspaceHeader: "agent-b",
+	})
+	doReq(t, h, "PUT", "/_api/v1/files/mem/session/bootstrap.md", "status: pending|in_progress|blocked|complete\n")
+
+	w := doReq(t, h, "GET", "/_api/v1/subagent/list", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("subagent list status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["workspace"] != state.BaseWorkspaceID {
+		t.Fatalf("expected base workspace scope, got %v", m["workspace"])
+	}
+	entries := m["entries"].([]any)
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 status entries, got %d: %s", len(entries), w.Body.String())
+	}
+	got := map[string]string{}
+	for _, raw := range entries {
+		entry := raw.(map[string]any)
+		workspace := entry["workspace"].(string)
+		path := entry["path"].(string)
+		status := entry["status"].(map[string]any)["status"].(string)
+		got[workspace+"::"+path] = status
+	}
+	if got["base::/mem/session/subagents/base.md"] != "pending" {
+		t.Fatalf("missing base status entry: %v", got)
+	}
+	if got["agent-a::/mem/session/subagents/a.md"] != "in_progress" {
+		t.Fatalf("missing agent-a status entry: %v", got)
+	}
+	if got["agent-b::/mem/session/workers/b.md"] != "complete" {
+		t.Fatalf("missing agent-b status entry: %v", got)
+	}
+}
+
+func TestAPISubagentListRespectsWorkspaceHeader(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReqWithHeaders(t, h, "PUT", "/_api/v1/files/mem/session/subagents/a.md", "status: in_progress\ntask: alpha\n", map[string]string{
+		workspaceHeader: "agent-a",
+	})
+	doReqWithHeaders(t, h, "PUT", "/_api/v1/files/mem/session/subagents/b.md", "status: blocked\ntask: beta\n", map[string]string{
+		workspaceHeader: "agent-b",
+	})
+
+	w := doReqWithHeaders(t, h, "GET", "/_api/v1/subagent/list", "", map[string]string{
+		workspaceHeader: "agent-a",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("workspace subagent list status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["workspace"] != "agent-a" {
+		t.Fatalf("expected agent-a workspace scope, got %v", m["workspace"])
+	}
+	entries := m["entries"].([]any)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 workspace-scoped entry, got %d: %s", len(entries), w.Body.String())
+	}
+	entry := entries[0].(map[string]any)
+	if entry["workspace"] != "agent-a" {
+		t.Fatalf("expected agent-a entry, got %v", entry["workspace"])
 	}
 }
 

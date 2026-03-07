@@ -22,6 +22,24 @@ EVALUATORS=(
 log()  { echo "[loop] $*"; }
 die()  { echo "[loop] ERROR: $*" >&2; exit 1; }
 
+# strip verbose fields from feedback before passing to developer
+# keeps: score, blockers, friction_points, biggest_fix, missing_feature, discoverability
+# drops: raw_notes, what_worked (large, not actionable for fixes)
+trim_feedback() {
+  local file="$1"
+  python3 -c "
+import sys, json
+KEEP = {'score','blockers','friction_points','confusion_points','biggest_fix',
+        'missing_feature','discoverability','handoff_quality','handoff_gap',
+        'task_completed','resume_succeeded','coordination_worked',
+        'how_you_found_workspace_feature','how_you_discovered_context',
+        'error_quality','help_text_quality','api_clarity'}
+d = json.load(open('$file'))
+trimmed = {k: v for k, v in d.items() if k in KEEP}
+print(json.dumps(trimmed, indent=2))
+" 2>/dev/null || cat "$file"
+}
+
 require_cmd() {
   command -v "$1" &>/dev/null || die "'$1' not found. Install it first."
 }
@@ -192,9 +210,10 @@ Implement a token-bucket rate limiter in Python.
       kill_daemon
     fi
 
-    # run evaluator in sandbox (no source code)
+    # run evaluator in sandbox (no source code, ephemeral = fresh context each run)
     codex exec \
       --dangerously-bypass-approvals-and-sandbox \
+      --ephemeral \
       -C "$SANDBOX" \
       -o "$RAW_FILE" \
       "$(cat "$EVAL_DIR/prompts/$eval_prompt")" || true
@@ -202,7 +221,9 @@ Implement a token-bucket rate limiter in Python.
     extract_json "$RAW_FILE" "$JSON_FILE"
 
     SCORE=$(extract_score "$JSON_FILE")
-    log "  $eval_name score: $SCORE"
+    # show token usage from raw output if codex reported it
+    TOKENS=$(grep -oP 'tokens used\s*\K[\d,]+' "$RAW_FILE" 2>/dev/null | tail -1 || echo "?")
+    log "  $eval_name score: $SCORE  tokens: $TOKENS"
 
     feedback_files+=("$JSON_FILE")
     echo "$iteration,$eval_name,$SCORE,—,$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$SCORES_FILE"
@@ -237,9 +258,26 @@ print(f'  [{name}] score={d.get(\"score\",\"?\")} | biggest_fix: {d.get(\"bigges
   # 5. stop daemon before developer edits source
   kill_daemon
 
-  # 6. merge all feedback for developer agent
+  # 6. merge trimmed feedback for developer agent (keep context lean)
   MERGED_FEEDBACK_FILE="$(mktemp /tmp/slate-feedback-XXXXXX.json)"
-  merge_feedback "${feedback_files[@]}" > "$MERGED_FEEDBACK_FILE"
+  python3 -c "
+import sys, json
+files = sys.argv[1:]
+KEEP = {'score','blockers','friction_points','confusion_points','biggest_fix',
+        'missing_feature','discoverability','handoff_quality','handoff_gap',
+        'task_completed','resume_succeeded','coordination_worked',
+        'how_you_found_workspace_feature','how_you_discovered_context',
+        'error_quality','help_text_quality','api_clarity'}
+result = {}
+for f in files:
+    name = f.split('/')[-1].replace('.json','')
+    try:
+        d = json.load(open(f))
+        result[name] = {k: v for k, v in d.items() if k in KEEP}
+    except Exception:
+        result[name] = {'error': 'could not parse'}
+print(json.dumps(result, indent=2))
+" "${feedback_files[@]}" > "$MERGED_FEEDBACK_FILE"
 
   DEVELOPER_PROMPT_FILE="$(mktemp /tmp/slate-dev-prompt-XXXXXX.txt)"
   python3 - "$EVAL_DIR/prompts/developer.md" "$MERGED_FEEDBACK_FILE" > "$DEVELOPER_PROMPT_FILE" <<'PYEOF'
@@ -252,6 +290,7 @@ PYEOF
   log "running developer agent..."
   codex exec \
     --dangerously-bypass-approvals-and-sandbox \
+    --ephemeral \
     -C "$REPO_ROOT" \
     "$(cat "$DEVELOPER_PROMPT_FILE")" || true
 
