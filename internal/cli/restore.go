@@ -26,13 +26,16 @@ var restoreCmd = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("loading config: %w", err)
 		}
-		engine, _, err := openWorkspace(cfg)
+		engine, workspace, err := openWorkspace(cfg)
 		if err != nil {
 			return err
 		}
 		defer engine.Close()
 
 		path := args[0]
+		if err := workspace.ValidateWorkspacePath(path); err != nil {
+			return fmt.Errorf("restoring %s: %w", path, err)
+		}
 		sourceCommit, err := resolveRestoreCommit(engine, path, restoreCommit, restoreHead)
 		if err != nil {
 			return fmt.Errorf("resolving restore source: %w", err)

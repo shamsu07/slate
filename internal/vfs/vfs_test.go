@@ -1,6 +1,8 @@
 package vfs
 
 import (
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/shxms/slate/internal/provider"
@@ -176,8 +178,17 @@ func TestVFSNoProviderError(t *testing.T) {
 	v := newTestVFS(t)
 
 	_, err := v.Read("/unknown/f.md")
-	if err != state.ErrNotFound {
-		t.Fatalf("expected ErrNotFound for unknown provider, got %v", err)
+	if err == nil {
+		t.Fatal("expected error for unknown provider")
+	}
+	if !errors.Is(err, state.ErrPathInvalid) {
+		t.Fatalf("expected ErrPathInvalid, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "/mem/...") {
+		t.Fatalf("expected /mem hint in error, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "/unknown/f.md") {
+		t.Fatalf("expected path in error, got %v", err)
 	}
 }
 

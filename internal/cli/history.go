@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/shxms/slate/internal/state"
 	"github.com/shxms/slate/pkg/config"
 	"github.com/spf13/cobra"
 )
@@ -22,11 +21,15 @@ var historyCmd = &cobra.Command{
 			return fmt.Errorf("loading config: %w", err)
 		}
 
-		engine, err := state.Open(cfg.DBPath())
+		engine, workspace, err := openWorkspace(cfg)
 		if err != nil {
-			return fmt.Errorf("opening database: %w", err)
+			return err
 		}
 		defer engine.Close()
+
+		if err := workspace.ValidateWorkspacePath(args[0]); err != nil {
+			return fmt.Errorf("reading history for %s: %w", args[0], err)
+		}
 
 		commits, err := engine.CommitLog("base", args[0], historyLimit)
 		if err != nil {

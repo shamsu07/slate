@@ -57,6 +57,23 @@ func New(engine *state.Engine, sessionID string, providers map[string]provider.P
 
 func (v *VFS) SessionID() string { return v.sessionID }
 
+func (v *VFS) ValidateWorkspacePath(path string) error {
+	path = cleanPath(path)
+	if err := validatePath(path); err != nil {
+		return err
+	}
+	if path == "/" {
+		return nil
+	}
+	if _, ok := parseHistoryPath(path); ok {
+		return nil
+	}
+	if _, _, ok := v.resolveProvider(path); !ok {
+		return v.noProviderPathError(path)
+	}
+	return nil
+}
+
 type historyRef struct {
 	n    int    // -1 means listing .history/ itself
 	path string // empty means listing HEAD~N/
@@ -85,7 +102,7 @@ func (v *VFS) Stat(path string) (*state.FileMeta, error) {
 
 	prov, rel, ok := v.resolveProvider(path)
 	if !ok {
-		return nil, state.ErrNotFound
+		return nil, v.noProviderPathError(path)
 	}
 
 	meta, err := prov.Stat(v.sessionID, rel)
@@ -145,7 +162,7 @@ func (v *VFS) Read(path string) ([]byte, error) {
 
 	prov, rel, ok := v.resolveProvider(path)
 	if !ok {
-		return nil, state.ErrNotFound
+		return nil, v.noProviderPathError(path)
 	}
 
 	return prov.Read(v.sessionID, rel)
@@ -163,7 +180,7 @@ func (v *VFS) Write(path string, data []byte) error {
 
 	prov, rel, ok := v.resolveProvider(path)
 	if !ok {
-		return fmt.Errorf("no provider for path: %s", path)
+		return v.noProviderPathError(path)
 	}
 
 	_, err := prov.Write(v.sessionID, rel, data)
@@ -182,7 +199,7 @@ func (v *VFS) Delete(path string) error {
 
 	prov, rel, ok := v.resolveProvider(path)
 	if !ok {
-		return fmt.Errorf("no provider for path: %s", path)
+		return v.noProviderPathError(path)
 	}
 
 	_, err := prov.Delete(v.sessionID, rel)
@@ -215,7 +232,7 @@ func (v *VFS) List(dirPath string) ([]state.DirEntry, error) {
 
 	prov, rel, ok := v.resolveProvider(dirPath)
 	if !ok {
-		return nil, state.ErrNotFound
+		return nil, v.noProviderPathError(dirPath)
 	}
 
 	return prov.List(v.sessionID, rel)
@@ -240,11 +257,11 @@ func (v *VFS) Rename(oldPath, newPath string) error {
 
 	oldProv, oldRel, ok := v.resolveProvider(oldPath)
 	if !ok {
-		return fmt.Errorf("no provider for path: %s", oldPath)
+		return v.noProviderPathError(oldPath)
 	}
 	newProv, newRel, ok := v.resolveProvider(newPath)
 	if !ok {
-		return fmt.Errorf("no provider for path: %s", newPath)
+		return v.noProviderPathError(newPath)
 	}
 
 	data, err := oldProv.Read(v.sessionID, oldRel)
@@ -334,6 +351,23 @@ func (v *VFS) resolveProvider(path string) (provider.Provider, string, bool) {
 		rel = parts[1]
 	}
 	return p, rel, true
+}
+
+func (v *VFS) noProviderPathError(path string) error {
+	return fmt.Errorf("%w: expected a provider-prefixed path such as %s; got %s", state.ErrPathInvalid, v.providerPathHint(), path)
+}
+
+func (v *VFS) providerPathHint() string {
+	if len(v.providers) == 0 {
+		return "/mem/..."
+	}
+
+	prefixes := make([]string, 0, len(v.providers))
+	for prefix := range v.providers {
+		prefixes = append(prefixes, fmt.Sprintf("/%s/...", prefix))
+	}
+	sort.Strings(prefixes)
+	return strings.Join(prefixes, " or ")
 }
 
 func parseHistoryPath(fullPath string) (*historyRef, bool) {

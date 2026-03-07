@@ -11,10 +11,28 @@ import (
 
 func executeCmd(t *testing.T, args ...string) string {
 	t.Helper()
-	return executeCmdWithInput(t, "", args...)
+	out, err := executeCmdWithInputErr(t, "", args...)
+	if err != nil {
+		t.Fatalf("execute %v: %v", args, err)
+	}
+	return out
 }
 
 func executeCmdWithInput(t *testing.T, input string, args ...string) string {
+	t.Helper()
+	out, err := executeCmdWithInputErr(t, input, args...)
+	if err != nil {
+		t.Fatalf("execute %v: %v", args, err)
+	}
+	return out
+}
+
+func executeCmdErr(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	return executeCmdWithInputErr(t, "", args...)
+}
+
+func executeCmdWithInputErr(t *testing.T, input string, args ...string) (string, error) {
 	t.Helper()
 	writeFromStdin = false
 	statusJSON = false
@@ -29,10 +47,8 @@ func executeCmdWithInput(t *testing.T, input string, args ...string) string {
 	rootCmd.SetErr(buf)
 	rootCmd.SetIn(strings.NewReader(input))
 	rootCmd.SetArgs(args)
-	if err := rootCmd.Execute(); err != nil {
-		t.Fatalf("execute %v: %v", args, err)
-	}
-	return buf.String()
+	err := rootCmd.Execute()
+	return buf.String(), err
 }
 
 func TestInitCreatesDB(t *testing.T) {
@@ -226,6 +242,32 @@ func TestStatusCleansStaleRuntimeFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "status.json")); !os.IsNotExist(err) {
 		t.Fatalf("expected stale status to be removed, got err=%v", err)
+	}
+}
+
+func TestCLIHistoryInvalidProviderPathHintsMemPrefix(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+
+	_, err := executeCmdErr(t, "history", "--slate-dir", dir, "/taskrunner/history.md")
+	if err == nil {
+		t.Fatal("expected invalid path error")
+	}
+	if !strings.Contains(err.Error(), "/mem/...") {
+		t.Fatalf("expected /mem hint in error, got %v", err)
+	}
+}
+
+func TestCLIRestoreInvalidProviderPathHintsMemPrefix(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+
+	_, err := executeCmdErr(t, "restore", "--slate-dir", dir, "--head", "1", "/taskrunner/restore.md")
+	if err == nil {
+		t.Fatal("expected invalid path error")
+	}
+	if !strings.Contains(err.Error(), "/mem/...") {
+		t.Fatalf("expected /mem hint in error, got %v", err)
 	}
 }
 

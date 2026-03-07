@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/shxms/slate/internal/action"
@@ -70,6 +71,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) registerRoutes() {
 	h.mux.HandleFunc("GET /_api/v1", h.handleDiscovery)
+	h.mux.HandleFunc("GET /_api/v1/help", h.handleHelp)
 	h.mux.HandleFunc("GET /_api/v1/health", h.handleHealth)
 	h.mux.HandleFunc("GET /_api/v1/stats", h.handleStats)
 	h.mux.HandleFunc("GET /_api/v1/audit", h.handleAudit)
@@ -126,10 +128,11 @@ func (h *Handler) accessLogMiddleware(next http.Handler) http.Handler {
 }
 
 func (h *Handler) handleDiscovery(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
+	writePrettyJSON(w, http.StatusOK, map[string]any{
 		"status":      "ok",
 		"version":     config.Version,
 		"api_prefix":  "/_api/v1",
+		"help_path":   "/_api/v1/help",
 		"health_path": "/_api/v1/health",
 		"actions": map[string]any{
 			"path":        "/_api/v1/actions",
@@ -212,6 +215,46 @@ func (h *Handler) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *Handler) handleHelp(w http.ResponseWriter, r *http.Request) {
+	writeText(w, http.StatusOK, strings.TrimSpace(`
+Slate API Index
+
+Path forms:
+- CLI and API paths use /mem/... (example: /mem/notes.md)
+- Mounted filesystem paths use ~/slate/mem/... when WebDAV mount succeeds
+
+Discovery:
+- GET /_api/v1
+- GET /_api/v1/help
+- GET /_api/v1/actions
+- GET /_api/v1/health
+
+Files:
+- GET    /_api/v1/files/{path...}
+- PUT    /_api/v1/files/{path...}
+- DELETE /_api/v1/files/{path...}
+- GET    /_api/v1/ls/{path...}
+- GET    /_api/v1/stat/{path...}
+- GET    /_api/v1/history/{path...}?limit=10
+- GET    /_api/v1/version/{path...}?commit=COMMIT_ID
+- POST   /_api/v1/restore/{path...}
+
+Actions:
+- POST /_api/v1/actions/exec
+- POST /_api/v1/actions/read
+- POST /_api/v1/actions/write
+- POST /_api/v1/actions/http
+
+Audit:
+- GET /_api/v1/audit
+- GET /_api/v1/actions/logs
+
+Example:
+- curl -X PUT http://127.0.0.1:36587/_api/v1/files/mem/notes.md -d 'hello'
+- curl http://127.0.0.1:36587/_api/v1/files/mem/notes.md
+`)+"\n")
+}
+
 func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":              "ok",
@@ -265,7 +308,7 @@ func (h *Handler) handleActionLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleActionDiscovery(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
+	writePrettyJSON(w, http.StatusOK, map[string]any{
 		"actions": actionContracts(),
 	})
 }
@@ -404,6 +447,10 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleHistory(w http.ResponseWriter, r *http.Request) {
 	path := "/" + r.PathValue("path")
+	if err := h.vfs.ValidateWorkspacePath(path); err != nil {
+		writePathError(w, err, path)
+		return
+	}
 	commits, err := h.engine.CommitLog(h.vfs.SessionID(), path, parseLimit(r, 20))
 	if err != nil {
 		writeErrorPayload(w, http.StatusInternalServerError, "internal", err.Error(), map[string]any{"path": path})
@@ -414,6 +461,10 @@ func (h *Handler) handleHistory(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleVersion(w http.ResponseWriter, r *http.Request) {
 	path := "/" + r.PathValue("path")
+	if err := h.vfs.ValidateWorkspacePath(path); err != nil {
+		writePathError(w, err, path)
+		return
+	}
 	commitID := r.URL.Query().Get("commit")
 	if commitID == "" {
 		writeErrorPayload(w, http.StatusBadRequest, "missing_parameter", "missing commit query parameter", map[string]any{
@@ -433,6 +484,10 @@ func (h *Handler) handleVersion(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleRestore(w http.ResponseWriter, r *http.Request) {
 	path := "/" + r.PathValue("path")
+	if err := h.vfs.ValidateWorkspacePath(path); err != nil {
+		writePathError(w, err, path)
+		return
+	}
 	var req restoreRequest
 	if err := action.ReadJSON(r.Body, &req); err != nil {
 		writeActionError(w, err, map[string]any{"path": path, "action": "restore"})
@@ -481,6 +536,20 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writePrettyJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(v)
+}
+
+func writeText(w http.ResponseWriter, status int, body string) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, body)
 }
 
 func writeActionError(w http.ResponseWriter, err error, details map[string]any) {

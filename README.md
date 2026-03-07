@@ -36,6 +36,10 @@ READY url=http://127.0.0.1:36587 mount_point=/home/you/slate mount_status=mounte
 
 If auto-mount fails, Slate still works through the local API and CLI file commands.
 
+Path forms:
+- mounted filesystem paths use `~/slate/mem/...`
+- Slate CLI and API paths use `/mem/...`
+
 ## CLI
 
 Slate includes direct file commands so agents can work without a WebDAV mount:
@@ -43,6 +47,7 @@ Slate includes direct file commands so agents can work without a WebDAV mount:
 ```bash
 slate ls /mem
 slate read /mem/CLAUDE.md
+slate cat /mem/CLAUDE.md
 slate write /mem/notes.md "hello"
 echo "from stdin" | slate write /mem/stdin.md --stdin
 slate rm /mem/stdin.md
@@ -57,10 +62,12 @@ slate status --json
 ## API
 
 All endpoints live under `/_api/v1/` on the same port as WebDAV (default `36587`).
+`GET /_api/v1/help` returns a concise plain-text index for humans. `GET /_api/v1` and `GET /_api/v1/actions` return pretty-printed JSON for agents and operators.
 
 ```bash
 # Discover the API surface
 curl http://localhost:36587/_api/v1
+curl http://localhost:36587/_api/v1/help
 curl http://localhost:36587/_api/v1/actions
 
 # Read and write files

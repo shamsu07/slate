@@ -107,9 +107,15 @@ func TestAPIDiscovery(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", w.Code, w.Body.String())
 	}
+	if !strings.Contains(w.Body.String(), "\n  \"") {
+		t.Fatalf("expected pretty-printed discovery JSON, got %q", w.Body.String())
+	}
 	m := decodeJSON(t, w)
 	if m["api_prefix"] != "/_api/v1" {
 		t.Fatalf("unexpected api_prefix: %v", m["api_prefix"])
+	}
+	if m["help_path"] != "/_api/v1/help" {
+		t.Fatalf("unexpected help_path: %v", m["help_path"])
 	}
 
 	actionsRoot := m["actions"].(map[string]any)
@@ -148,11 +154,35 @@ func TestAPIDiscovery(t *testing.T) {
 	}
 }
 
+func TestAPIHelp(t *testing.T) {
+	h, _ := newTestHandler(t)
+	w := doReq(t, h, "GET", "/_api/v1/help", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("Content-Type"); !strings.Contains(got, "text/plain") {
+		t.Fatalf("unexpected content type: %s", got)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "Slate API Index") {
+		t.Fatalf("missing title in help body: %q", body)
+	}
+	if !strings.Contains(body, "/mem/...") || !strings.Contains(body, "~/slate/mem/...") {
+		t.Fatalf("missing path guidance in help body: %q", body)
+	}
+	if !strings.Contains(body, "/_api/v1/actions/exec") {
+		t.Fatalf("missing actions in help body: %q", body)
+	}
+}
+
 func TestAPIActionDiscovery(t *testing.T) {
 	h, _ := newTestHandler(t)
 	w := doReq(t, h, "GET", "/_api/v1/actions", "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "\n  \"") {
+		t.Fatalf("expected pretty-printed actions JSON, got %q", w.Body.String())
 	}
 	m := decodeJSON(t, w)
 	actions := m["actions"].(map[string]any)
@@ -517,6 +547,43 @@ func TestAPIInvalidPathErrorShape(t *testing.T) {
 	m := decodeJSON(t, w)
 	if m["error"] != "invalid_path" {
 		t.Fatalf("expected invalid_path, got %v", m["error"])
+	}
+}
+
+func TestAPIUnknownProviderPathHintsMemPrefix(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	w := doReq(t, h, "PUT", "/_api/v1/files/taskrunner/investigation.md", "hello")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["error"] != "invalid_path" {
+		t.Fatalf("expected invalid_path, got %v", m["error"])
+	}
+	msg, _ := m["message"].(string)
+	if !strings.Contains(msg, "/mem/...") {
+		t.Fatalf("expected /mem hint in message, got %q", msg)
+	}
+	if m["path"] != "/taskrunner/investigation.md" {
+		t.Fatalf("unexpected path detail: %v", m["path"])
+	}
+}
+
+func TestAPIHistoryUnknownProviderPathHintsMemPrefix(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	w := doReq(t, h, "GET", "/_api/v1/history/taskrunner/investigation.md", "")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["error"] != "invalid_path" {
+		t.Fatalf("expected invalid_path, got %v", m["error"])
+	}
+	msg, _ := m["message"].(string)
+	if !strings.Contains(msg, "/mem/...") {
+		t.Fatalf("expected /mem hint in message, got %q", msg)
 	}
 }
 

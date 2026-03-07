@@ -7,3 +7,5 @@ bin/
 *.test
 coverage.out
 docs/dev/
+docs/feedback/
+slate-test/
