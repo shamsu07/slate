@@ -47,7 +47,7 @@ func executeCmdWithInputErr(t *testing.T, input string, args ...string) (string,
 	historyLimit = 20
 	historyJSON = false
 	restoreCommit = ""
-	restoreHead = 0
+	restoreHead = ""
 	cfgSlateDir = ""
 	buf := new(bytes.Buffer)
 	rootCmd.SetOut(buf)
@@ -217,6 +217,9 @@ func TestStatusJSONNotRunning(t *testing.T) {
 	if payload["reachable"] != false {
 		t.Fatalf("expected reachable=false, got: %v", payload["reachable"])
 	}
+	if payload["mount_required"] != false {
+		t.Fatalf("expected mount_required=false, got: %v", payload["mount_required"])
+	}
 }
 
 func TestStatusJSONReachable(t *testing.T) {
@@ -254,6 +257,9 @@ func TestStatusJSONReachable(t *testing.T) {
 	if payload["health_path"] != server.URL+"/_api/v1/health" {
 		t.Fatalf("unexpected health_path: %v", payload["health_path"])
 	}
+	if payload["mount_required"] != false {
+		t.Fatalf("expected mount_required=false, got: %v", payload["mount_required"])
+	}
 }
 
 func TestStatusJSONUnreachable(t *testing.T) {
@@ -279,6 +285,9 @@ func TestStatusJSONUnreachable(t *testing.T) {
 	if payload["health_error"] == "" {
 		t.Fatalf("expected health_error, got: %v", payload)
 	}
+	if payload["mount_required"] != false {
+		t.Fatalf("expected mount_required=false, got: %v", payload["mount_required"])
+	}
 }
 
 func TestBootstrapSubagent(t *testing.T) {
@@ -293,6 +302,15 @@ func TestBootstrapSubagent(t *testing.T) {
 	}
 	if !strings.Contains(out, "/mem/session/plan.md") || !strings.Contains(out, "/mem/session/notes.md") {
 		t.Fatalf("expected context paths in output, got: %s", out)
+	}
+	if strings.Contains(out, "read /mem/CLAUDE.md") {
+		t.Fatalf("did not expect hardcoded CLAUDE.md read in bootstrap output, got: %s", out)
+	}
+	if !strings.Contains(out, "status: pending|in_progress|blocked|complete") {
+		t.Fatalf("expected shared status convention, got: %s", out)
+	}
+	if !strings.Contains(out, "/_api/v1/actions/exec") {
+		t.Fatalf("expected exec action example, got: %s", out)
 	}
 }
 
@@ -330,6 +348,23 @@ func TestCLIRestoreByHead(t *testing.T) {
 	readOut := executeCmd(t, "read", "--slate-dir", dir, "/mem/restore.md")
 	if readOut != "v1" {
 		t.Fatalf("expected restored content v1, got %q", readOut)
+	}
+}
+
+func TestCLIRestoreByHeadZero(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/restore-head-zero.md", "v1")
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/restore-head-zero.md", "v2")
+
+	out := executeCmd(t, "restore", "--slate-dir", dir, "--head", "0", "/mem/restore-head-zero.md")
+	if !strings.Contains(out, "Restored /mem/restore-head-zero.md") {
+		t.Fatalf("unexpected restore output: %s", out)
+	}
+
+	readOut := executeCmd(t, "read", "--slate-dir", dir, "/mem/restore-head-zero.md")
+	if readOut != "v2" {
+		t.Fatalf("expected restored content v2, got %q", readOut)
 	}
 }
 

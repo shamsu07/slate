@@ -32,12 +32,13 @@ type Options struct {
 
 // StatusInfo is written to status.json while the daemon is running.
 type StatusInfo struct {
-	PID         int    `json:"pid"`
-	URL         string `json:"url,omitempty"`
-	MountPoint  string `json:"mount_point,omitempty"`
-	MountStatus string `json:"mount_status,omitempty"`
-	MountError  string `json:"mount_error,omitempty"`
-	ReadyAt     string `json:"ready_at,omitempty"`
+	PID           int    `json:"pid"`
+	URL           string `json:"url,omitempty"`
+	MountPoint    string `json:"mount_point,omitempty"`
+	MountStatus   string `json:"mount_status,omitempty"`
+	MountRequired bool   `json:"mount_required"`
+	MountError    string `json:"mount_error,omitempty"`
+	ReadyAt       string `json:"ready_at,omitempty"`
 }
 
 const baseSessionID = "base"
@@ -136,11 +137,12 @@ func run(ctx context.Context, opts Options) error {
 	case listenAddr := <-t.Ready():
 		url := fmt.Sprintf("http://%s", listenAddr)
 		statusInfo = StatusInfo{
-			PID:         os.Getpid(),
-			URL:         url,
-			MountPoint:  cfg.MountPoint,
-			MountStatus: "mounted",
-			ReadyAt:     time.Now().UTC().Format(time.RFC3339Nano),
+			PID:           os.Getpid(),
+			URL:           url,
+			MountPoint:    cfg.MountPoint,
+			MountStatus:   "mounted",
+			MountRequired: false,
+			ReadyAt:       time.Now().UTC().Format(time.RFC3339Nano),
 		}
 
 		logger.Info("daemon ready", "url", url, "mount_point", cfg.MountPoint)
@@ -160,7 +162,7 @@ func run(ctx context.Context, opts Options) error {
 			logger.Error("status write failed", "path", statusFilePath, "error", err)
 			fmt.Printf("Failed to write status file: %v\n", err)
 		}
-		fmt.Printf("READY url=%s mount_point=%s mount_status=%s\n", url, cfg.MountPoint, statusInfo.MountStatus)
+		fmt.Printf("READY url=%s mount_point=%s mount_status=%s mount_required=%t\n", url, cfg.MountPoint, statusInfo.MountStatus, statusInfo.MountRequired)
 	}
 
 	err = <-serveErrCh

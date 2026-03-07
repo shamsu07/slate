@@ -34,7 +34,7 @@ type Handler struct {
 
 type restoreRequest struct {
 	Commit string `json:"commit,omitempty"`
-	Head   int    `json:"head,omitempty"`
+	Head   *int   `json:"head,omitempty"`
 }
 
 func New(v *vfs.VFS, e *state.Engine) *Handler {
@@ -200,7 +200,7 @@ func (h *Handler) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 					"one_of": []string{"commit", "head"},
 					"fields": map[string]any{
 						"commit": "string commit id to restore from",
-						"head":   "integer history offset meaning HEAD~N",
+						"head":   "integer history offset meaning HEAD~N where 0 means current HEAD",
 					},
 				},
 			},
@@ -257,6 +257,11 @@ Actions:
 - POST /_api/v1/actions/write
 - POST /_api/v1/actions/http
 
+Notes:
+- /_api/v1/files/* is the direct resource interface for normal file IO
+- /_api/v1/actions/read and /_api/v1/actions/write are action-shaped equivalents for callers that only speak POST action invocations
+- mount_status=failed is non-fatal when mount_required=false
+
 Audit:
 - GET /_api/v1/audit
 - GET /_api/v1/actions/logs
@@ -277,6 +282,7 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"history_depth_limit": vfs.HistoryDepthLimit(),
 		"query_limit_max":     maxQueryLimit,
 		"schema_version":      state.SchemaVersion(),
+		"mount_required":      false,
 		"workspace_root":      h.cfg.MountPoint,
 		"slate_dir":           h.cfg.SlateDir,
 		"db_path":             h.cfg.DBPath(),
@@ -294,10 +300,17 @@ func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request) {
 		writeErrorPayload(w, http.StatusInternalServerError, "internal", err.Error(), nil)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]int{
-		"file_count":   s.FileCount,
-		"commit_count": s.CommitCount,
-		"action_count": s.ActionCount,
+	dbSizeBytes := int64(0)
+	if info, err := os.Stat(h.cfg.DBPath()); err == nil {
+		dbSizeBytes = info.Size()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"file_count":       s.FileCount,
+		"commit_count":     s.CommitCount,
+		"action_count":     s.ActionCount,
+		"latest_commit_at": s.LatestCommitAt,
+		"latest_action_at": s.LatestActionAt,
+		"db_size_bytes":    dbSizeBytes,
 	})
 }
 
@@ -531,14 +544,26 @@ func (h *Handler) handleRestore(w http.ResponseWriter, r *http.Request) {
 		writeActionError(w, err, map[string]any{"path": path, "action": "restore"})
 		return
 	}
-	if (req.Commit == "" && req.Head <= 0) || (req.Commit != "" && req.Head > 0) {
+	headProvided := req.Head != nil
+	headValue := 0
+	if req.Head != nil {
+		headValue = *req.Head
+	}
+	if (req.Commit == "" && !headProvided) || (req.Commit != "" && headProvided) {
 		writeErrorPayload(w, http.StatusBadRequest, "invalid_request", "provide exactly one of commit or head", map[string]any{
 			"path": path,
 		})
 		return
 	}
+	if headProvided && headValue < 0 {
+		writeErrorPayload(w, http.StatusBadRequest, "invalid_request", "head must be >= 0", map[string]any{
+			"path": path,
+			"head": headValue,
+		})
+		return
+	}
 
-	sourceCommit, err := resolveRestoreCommit(h.engine, h.vfs.SessionID(), path, req.Commit, req.Head)
+	sourceCommit, err := resolveRestoreCommit(h.engine, h.vfs.SessionID(), path, req.Commit, headValue)
 	if err != nil {
 		writePathError(w, err, path)
 		return
@@ -703,7 +728,7 @@ func actionContracts() map[string]any {
 		"read": map[string]any{
 			"method":      http.MethodPost,
 			"path":        "/_api/v1/actions/read",
-			"description": "Read one path through the action API",
+			"description": "Read one path through the action API; equivalent to GET /_api/v1/files/{path...} for action-only callers",
 			"request": map[string]any{
 				"required": []string{"path"},
 				"fields": map[string]any{
@@ -719,7 +744,7 @@ func actionContracts() map[string]any {
 		"write": map[string]any{
 			"method":      http.MethodPost,
 			"path":        "/_api/v1/actions/write",
-			"description": "Write one path through the action API",
+			"description": "Write one path through the action API; equivalent to PUT /_api/v1/files/{path...} for action-only callers",
 			"request": map[string]any{
 				"required": []string{"path", "content"},
 				"fields": map[string]any{

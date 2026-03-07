@@ -386,9 +386,11 @@ func latestCommitID(tx *sql.Tx, sessionID, path string) (string, error) {
 }
 
 type Stats struct {
-	FileCount   int
-	CommitCount int
-	ActionCount int
+	FileCount      int
+	CommitCount    int
+	ActionCount    int
+	LatestCommitAt string
+	LatestActionAt string
 }
 
 func (e *Engine) GetStats(sessionID string) (Stats, error) {
@@ -420,6 +422,16 @@ func (e *Engine) GetStats(sessionID string) (Stats, error) {
 	if err := e.reader.QueryRow(`
 		SELECT COUNT(*) FROM action_logs
 		WHERE session_id IN (?, 'base')`, sessionID).Scan(&s.ActionCount); err != nil {
+		return Stats{}, err
+	}
+	if err := e.reader.QueryRow(`
+		SELECT COALESCE(MAX(timestamp), '') FROM commits
+		WHERE session_id IN (?, 'base')`, sessionID).Scan(&s.LatestCommitAt); err != nil {
+		return Stats{}, err
+	}
+	if err := e.reader.QueryRow(`
+		SELECT COALESCE(MAX(finished_at), '') FROM action_logs
+		WHERE session_id IN (?, 'base')`, sessionID).Scan(&s.LatestActionAt); err != nil {
 		return Stats{}, err
 	}
 	return s, nil

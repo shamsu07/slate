@@ -19,11 +19,12 @@ import (
 var statusJSON bool
 
 type statusOutput struct {
-	Running   bool   `json:"running"`
-	Reachable bool   `json:"reachable"`
-	PID       int    `json:"pid,omitempty"`
-	URL       string `json:"url,omitempty"`
-	Version   string `json:"version"`
+	Running       bool   `json:"running"`
+	Reachable     bool   `json:"reachable"`
+	PID           int    `json:"pid,omitempty"`
+	URL           string `json:"url,omitempty"`
+	Version       string `json:"version"`
+	MountRequired bool   `json:"mount_required"`
 
 	MountPoint  string `json:"mount_point,omitempty"`
 	MountStatus string `json:"mount_status,omitempty"`
@@ -55,6 +56,7 @@ var statusCmd = &cobra.Command{
 
 		out := statusOutput{
 			Version:          config.Version,
+			MountRequired:    false,
 			SlateDir:         cfg.SlateDir,
 			DBPath:           cfg.DBPath(),
 			ConfigPath:       cfg.ConfigPath(),
@@ -97,6 +99,7 @@ var statusCmd = &cobra.Command{
 				out.URL = info.URL
 				out.MountPoint = info.MountPoint
 				out.MountStatus = info.MountStatus
+				out.MountRequired = info.MountRequired
 				out.MountError = info.MountError
 				out.ReadyAt = info.ReadyAt
 			}
@@ -141,7 +144,11 @@ func printStatus(cmd *cobra.Command, out statusOutput) error {
 		fmt.Fprintf(cmd.OutOrStdout(), "  Mount:     %s\n", out.MountPoint)
 	}
 	if out.MountStatus != "" {
-		fmt.Fprintf(cmd.OutOrStdout(), "  Mounted:   %s\n", out.MountStatus)
+		if out.MountRequired {
+			fmt.Fprintf(cmd.OutOrStdout(), "  Mounted:   %s\n", out.MountStatus)
+		} else {
+			fmt.Fprintf(cmd.OutOrStdout(), "  Mounted:   %s (optional)\n", out.MountStatus)
+		}
 	}
 	if out.MountError != "" {
 		fmt.Fprintf(cmd.OutOrStdout(), "  MountErr:  %s\n", out.MountError)

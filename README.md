@@ -31,10 +31,10 @@ On startup Slate will:
 - print a machine-readable readiness line:
 
 ```text
-READY url=http://127.0.0.1:36587 mount_point=/home/you/slate mount_status=mounted
+READY url=http://127.0.0.1:36587 mount_point=/home/you/slate mount_status=mounted mount_required=false
 ```
 
-If auto-mount fails, Slate still works through the local API and CLI file commands.
+If auto-mount fails, Slate still works through the local API and CLI file commands. `mount_status=failed` is non-fatal when `mount_required=false`.
 
 Path forms:
 - mounted filesystem paths use `~/slate/mem/...`
@@ -57,13 +57,14 @@ EOF
 echo "from stdin" | slate write /mem/stdin.md
 slate rm /mem/stdin.md
 slate history /mem/notes.md --json
+slate restore /mem/notes.md --head 0
 slate restore /mem/notes.md --head 1
 slate restore /mem/notes.md --commit COMMIT_ID
 slate status --json
 slate bootstrap subagent --progress /mem/session/subagents/worker-1.md --context /mem/plan.md
 ```
 
-`slate status --json` reads the local readiness file written by the daemon and reports operator details such as the DB path, config path, PID path, active action policy, and mount state.
+`slate status --json` reads the local readiness file written by the daemon and reports operator details such as the DB path, config path, PID path, active action policy, mount state, and whether the mount is required.
 `slate write` accepts either an inline content argument or piped stdin. `--stdin` is still available when you want to force stdin mode explicitly.
 `slate search` searches current workspace files without requiring the mount. `slate bootstrap subagent` prints a compact instruction block for delegated agents.
 
@@ -90,6 +91,8 @@ curl http://localhost:36587/_api/v1/stat/mem/notes.md
 curl http://localhost:36587/_api/v1/history/mem/notes.md?limit=10
 curl http://localhost:36587/_api/v1/version/mem/notes.md?commit=COMMIT_ID
 curl -X POST http://localhost:36587/_api/v1/restore/mem/notes.md \
+  -d '{"head":0}'
+curl -X POST http://localhost:36587/_api/v1/restore/mem/notes.md \
   -d '{"head":1}'
 curl -X POST http://localhost:36587/_api/v1/restore/mem/notes.md \
   -d '{"commit":"COMMIT_ID"}'
@@ -110,7 +113,7 @@ Slate v1 exposes four built-in action types:
 curl -X POST http://localhost:36587/_api/v1/actions/exec \
   -d '{"command":"go","args":["env","GOOS"],"env":{"FOO":"bar"},"timeout_ms":5000}'
 
-# Read and write via the action API
+# Read and write via the action API when your caller only speaks action-style POSTs
 curl -X POST http://localhost:36587/_api/v1/actions/read \
   -d '{"path":"/mem/notes.md"}'
 curl -X POST http://localhost:36587/_api/v1/actions/write \
@@ -137,6 +140,7 @@ The exec and HTTP actions can also be constrained through local config:
 - `max_http_timeout_ms`
 
 For `exec`, the returned `cwd` is the effective working directory used for the process, even when the request omits `cwd`.
+`stdout` and `stderr` are always present in the JSON response, even when empty.
 
 Errors are machine-readable:
 
@@ -154,6 +158,7 @@ Errors are machine-readable:
 - enabled action types
 - whether outbound HTTP is enabled
 - the active action policy
+- whether the filesystem mount is optional
 - history depth limit
 - current schema version
 - workspace and data directories
@@ -167,6 +172,7 @@ For local readiness checks, `slate status --json` now distinguishes:
 - whether the daemon process is running
 - whether the daemon status file exists
 - whether the local API is actually reachable
+- whether a mount failure is non-fatal
 
 ## Architecture
 

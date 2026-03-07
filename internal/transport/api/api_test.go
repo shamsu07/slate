@@ -91,6 +91,9 @@ func TestAPIHealth(t *testing.T) {
 	if m["discovery_path"] != "/_api/v1" {
 		t.Fatalf("unexpected discovery_path: %v", m["discovery_path"])
 	}
+	if m["mount_required"] != false {
+		t.Fatalf("expected mount_required=false, got %v", m["mount_required"])
+	}
 	if m["pid"].(float64) <= 0 {
 		t.Fatalf("expected positive pid, got %v", m["pid"])
 	}
@@ -180,6 +183,9 @@ func TestAPIHelp(t *testing.T) {
 	if !strings.Contains(body, "/_api/v1/search/{path...}?q=QUERY") {
 		t.Fatalf("missing search in help body: %q", body)
 	}
+	if !strings.Contains(body, "action-shaped equivalents") {
+		t.Fatalf("missing action/files note in help body: %q", body)
+	}
 }
 
 func TestAPIActionDiscovery(t *testing.T) {
@@ -221,6 +227,12 @@ func TestAPIStats(t *testing.T) {
 	}
 	if _, ok := m["action_count"]; !ok {
 		t.Fatal("expected action_count in stats")
+	}
+	if _, ok := m["db_size_bytes"]; !ok {
+		t.Fatal("expected db_size_bytes in stats")
+	}
+	if _, ok := m["latest_commit_at"]; !ok {
+		t.Fatal("expected latest_commit_at in stats")
 	}
 }
 
@@ -408,6 +420,26 @@ func TestAPIRestoreByHead(t *testing.T) {
 	}
 }
 
+func TestAPIRestoreByHeadZero(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/r0.md", "v1")
+	doReq(t, h, "PUT", "/_api/v1/files/mem/r0.md", "v2")
+
+	w := doReq(t, h, "POST", "/_api/v1/restore/mem/r0.md", `{"head":0}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("restore status %d: %s", w.Code, w.Body.String())
+	}
+
+	w = doReq(t, h, "GET", "/_api/v1/files/mem/r0.md", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("get status %d: %s", w.Code, w.Body.String())
+	}
+	if w.Body.String() != "v2" {
+		t.Fatalf("got %q, want %q", w.Body.String(), "v2")
+	}
+}
+
 func TestAPIRestoreByCommit(t *testing.T) {
 	h, _ := newTestHandler(t)
 
@@ -488,6 +520,13 @@ func TestAPIActionExec(t *testing.T) {
 	stdout := strings.TrimSpace(m["stdout"].(string))
 	if stdout == "" {
 		t.Fatal("expected stdout from go env GOOS")
+	}
+	stderr, ok := m["stderr"]
+	if !ok {
+		t.Fatal("expected stderr key in exec response")
+	}
+	if stderr.(string) != "" {
+		t.Fatalf("expected empty stderr, got %q", stderr)
 	}
 }
 

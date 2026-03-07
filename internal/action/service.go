@@ -87,8 +87,8 @@ type ExecResult struct {
 	Command    []string `json:"command"`
 	Cwd        string   `json:"cwd,omitempty"`
 	ExitCode   int      `json:"exit_code"`
-	Stdout     string   `json:"stdout,omitempty"`
-	Stderr     string   `json:"stderr,omitempty"`
+	Stdout     string   `json:"stdout"`
+	Stderr     string   `json:"stderr"`
 	DurationMS int64    `json:"duration_ms"`
 	TimedOut   bool     `json:"timed_out,omitempty"`
 	Truncated  bool     `json:"truncated,omitempty"`
