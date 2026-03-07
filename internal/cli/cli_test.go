@@ -307,6 +307,44 @@ func TestStatusJSONUnreachable(t *testing.T) {
 	}
 }
 
+func TestStatusJSONKeepsLiveRuntimeFilesWhenPIDFileIsEmpty(t *testing.T) {
+	dir := t.TempDir()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_api/v1/health" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer server.Close()
+
+	if err := os.WriteFile(filepath.Join(dir, "slate.pid"), nil, 0600); err != nil {
+		t.Fatalf("write empty pid: %v", err)
+	}
+	statusJSON := `{"pid":` + strconv.Itoa(os.Getpid()) + `,"url":"` + server.URL + `","mount_status":"disabled","mount_required":false}`
+	if err := os.WriteFile(filepath.Join(dir, "status.json"), []byte(statusJSON), 0600); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+
+	out := executeCmd(t, "status", "--slate-dir", dir, "--json")
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("decode status json: %v", err)
+	}
+	if payload["running"] != true {
+		t.Fatalf("expected running=true, got: %v", payload["running"])
+	}
+	if payload["reachable"] != true {
+		t.Fatalf("expected reachable=true, got: %v", payload["reachable"])
+	}
+	if _, err := os.Stat(filepath.Join(dir, "slate.pid")); err != nil {
+		t.Fatalf("expected live pid file to remain, got: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "status.json")); err != nil {
+		t.Fatalf("expected live status file to remain, got: %v", err)
+	}
+}
+
 func TestSlateCommandUsesCurrentExecutableWhenInvokedAsSlate(t *testing.T) {
 	lookupSlateOnPath = func(string) (string, error) {
 		return "", os.ErrNotExist
@@ -439,6 +477,9 @@ func TestBootstrapSubagent(t *testing.T) {
 	}
 	if !strings.Contains(out, "status: pending|in_progress|blocked|complete") {
 		t.Fatalf("expected shared status convention, got: %s", out)
+	}
+	if !strings.Contains(out, "slate subagent list --json") {
+		t.Fatalf("expected coordinator rediscovery hint, got: %s", out)
 	}
 	if !strings.Contains(out, "/_api/v1/actions/exec") {
 		t.Fatalf("expected exec action example, got: %s", out)
@@ -630,7 +671,7 @@ func TestCLISubagentStatusJSON(t *testing.T) {
 func TestCLISubagentListAcrossWorkspaces(t *testing.T) {
 	dir := t.TempDir()
 	executeCmd(t, "init", "--slate-dir", dir)
-	executeCmd(t, "write", "--slate-dir", dir, "/mem/session/base.md", "status: pending\ntask: base\n")
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/session/subagents/base.md", "status: pending\ntask: base\n")
 	executeCmd(t, "write", "--slate-dir", dir, "--workspace", "agent-a", "/mem/session/subagents/a.md", "status: in_progress\ntask: alpha\n")
 	executeCmd(t, "write", "--slate-dir", dir, "--workspace", "agent-b", "/mem/session/workers/b.md", "status: complete\ntask: beta\n")
 	executeCmd(t, "write", "--slate-dir", dir, "--workspace", "agent-b", "/mem/session/notes.md", "not a status file")
@@ -654,7 +695,7 @@ func TestCLISubagentListAcrossWorkspaces(t *testing.T) {
 		got[workspace+"::"+path] = status["status"].(string)
 	}
 
-	if got["base::/mem/session/base.md"] != "pending" {
+	if got["base::/mem/session/subagents/base.md"] != "pending" {
 		t.Fatalf("missing base status entry: %v", got)
 	}
 	if got["agent-a::/mem/session/subagents/a.md"] != "in_progress" {
@@ -663,8 +704,55 @@ func TestCLISubagentListAcrossWorkspaces(t *testing.T) {
 	if got["agent-b::/mem/session/workers/b.md"] != "complete" {
 		t.Fatalf("missing agent-b status entry: %v", got)
 	}
-	if _, ok := got["agent-a::/mem/session/base.md"]; ok {
+	if _, ok := got["agent-a::/mem/session/subagents/base.md"]; ok {
 		t.Fatalf("did not expect inherited base status to be duplicated in agent-a: %v", got)
+	}
+}
+
+func TestCLISubagentListIgnoresNonCanonicalSessionFilesByDefault(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/session/bootstrap.md", "status: pending|in_progress|blocked|complete\n")
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/session/plan.md", "task: base\ndetail: investigate\n")
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/session/subagents/a.md", "status: blocked\ntask: alpha\n")
+
+	out := executeCmd(t, "subagent", "list", "--slate-dir", dir, "--json")
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("decode subagent list json: %v", err)
+	}
+	roots := payload["roots"].([]any)
+	if len(roots) != 2 {
+		t.Fatalf("expected 2 canonical roots, got %v", payload["roots"])
+	}
+	entries := payload["entries"].([]any)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 status entry, got %d: %s", len(entries), out)
+	}
+	entry := entries[0].(map[string]any)
+	if entry["path"] != "/mem/session/subagents/a.md" {
+		t.Fatalf("unexpected status entry path: %v", entry["path"])
+	}
+}
+
+func TestCLISubagentListCustomRootRequiresKnownStatus(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/session/bootstrap.md", "status: pending|in_progress|blocked|complete\n")
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/session/worker.md", "status: blocked\ntask: beta\n")
+
+	out := executeCmd(t, "subagent", "list", "--slate-dir", dir, "--root", "/mem", "--json")
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("decode custom-root subagent list json: %v", err)
+	}
+	entries := payload["entries"].([]any)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 explicit status entry, got %d: %s", len(entries), out)
+	}
+	entry := entries[0].(map[string]any)
+	if entry["path"] != "/mem/session/worker.md" {
+		t.Fatalf("unexpected custom-root status entry path: %v", entry["path"])
 	}
 }
 

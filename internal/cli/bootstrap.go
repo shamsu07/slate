@@ -23,6 +23,10 @@ var bootstrapCmd = &cobra.Command{
 var bootstrapSubagentCmd = &cobra.Command{
 	Use:   "subagent",
 	Short: "Print a concise Slate bootstrap snippet for a delegated agent",
+	Example: strings.Join([]string{
+		"  slate bootstrap subagent --progress /mem/session/subagents/worker-1.md --context /mem/session/plan.md",
+		"  slate --workspace worker-1 bootstrap subagent --task \"investigate status output\"",
+	}, "\n"),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := config.Load(cfgSlateDir)
 		if err != nil {
@@ -57,6 +61,7 @@ var bootstrapSubagentCmd = &cobra.Command{
 		fmt.Fprintf(&body, "- write progress updates to %s\n", progressPath)
 		fmt.Fprintf(&body, "- write final status to %s before you finish\n", progressPath)
 		body.WriteString("- use a stable status line: status: pending|in_progress|blocked|complete\n")
+		body.WriteString("- keep status files under /mem/session/subagents or /mem/session/workers so coordinators can rediscover them with `slate subagent list --json`\n")
 		if len(bootstrapContextPaths) > 0 {
 			body.WriteString("\nRead these context files first:\n")
 			for _, path := range bootstrapContextPaths {

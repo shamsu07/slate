@@ -23,6 +23,11 @@ var (
 	subagentListRoot   string
 )
 
+var defaultSubagentStatusRoots = []string{
+	"/mem/session/subagents",
+	"/mem/session/workers",
+}
+
 var subagentCmd = &cobra.Command{
 	Use:   "subagent",
 	Short: "Inspect delegated-agent state stored in Slate",
@@ -31,7 +36,11 @@ var subagentCmd = &cobra.Command{
 var subagentStatusCmd = &cobra.Command{
 	Use:   "status <path>",
 	Short: "Parse a subagent status file using the shared key:value convention",
-	Args:  cobra.ExactArgs(1),
+	Example: strings.Join([]string{
+		"  slate subagent status /mem/session/subagents/worker-1.md",
+		"  slate --workspace worker-1 subagent status --json /mem/session/subagents/current.md",
+	}, "\n"),
+	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := config.Load(cfgSlateDir)
 		if err != nil {
@@ -83,8 +92,13 @@ type listedWorkspaceFile struct {
 
 var subagentListCmd = &cobra.Command{
 	Use:   "list",
-	Short: "List parsed subagent status files across workspaces",
-	Long:  "List parsed subagent status files across all known workspaces by default. Pass --workspace NAME to limit results to one workspace.",
+	Short: "List explicit subagent status files across workspaces",
+	Long:  "List explicit subagent status files across all known workspaces by default. Slate only scans the canonical status roots /mem/session/subagents and /mem/session/workers unless you override --root.",
+	Example: strings.Join([]string{
+		"  slate subagent list --json",
+		"  slate --workspace worker-1 subagent list --json",
+		"  slate subagent list --root /mem/session/subagents",
+	}, "\n"),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := config.Load(cfgSlateDir)
 		if err != nil {
@@ -103,11 +117,12 @@ var subagentListCmd = &cobra.Command{
 		if subagentListJSON {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{
 				"root":    normalizeSubagentListRoot(subagentListRoot),
+				"roots":   subagentListRoots(subagentListRoot),
 				"entries": entries,
 			})
 		}
 		if len(entries) == 0 {
-			_, err := fmt.Fprintf(cmd.OutOrStdout(), "No subagent status files found under %s\n", normalizeSubagentListRoot(subagentListRoot))
+			_, err := fmt.Fprintf(cmd.OutOrStdout(), "No subagent status files found under %s\n", strings.Join(subagentListRoots(subagentListRoot), ", "))
 			return err
 		}
 		for _, entry := range entries {
@@ -130,7 +145,7 @@ var subagentListCmd = &cobra.Command{
 func init() {
 	subagentStatusCmd.Flags().BoolVar(&subagentStatusJSON, "json", false, "print machine-readable JSON subagent status")
 	subagentListCmd.Flags().BoolVar(&subagentListJSON, "json", false, "print machine-readable JSON subagent listings")
-	subagentListCmd.Flags().StringVar(&subagentListRoot, "root", defaultSubagentListRoot, "Slate root path to scan for subagent status files")
+	subagentListCmd.Flags().StringVar(&subagentListRoot, "root", defaultSubagentListRoot, "Slate root path to scan; the default /mem/session expands to the canonical subagent status roots")
 	subagentCmd.AddCommand(subagentListCmd)
 	subagentCmd.AddCommand(subagentStatusCmd)
 }
@@ -141,41 +156,49 @@ func collectSubagentListEntries(engine *state.Engine, workspace *vfs.VFS, root s
 		return nil, err
 	}
 
-	root = normalizeSubagentListRoot(root)
+	roots := subagentListRoots(root)
 	var entries []subagentListEntry
 	for _, workspaceID := range workspaceIDs {
 		current := workspace.WithSession(workspaceID)
-		files, err := listWorkspaceFiles(current, root)
-		if err != nil {
-			return nil, fmt.Errorf("listing %s in workspace %s: %w", root, workspaceID, err)
-		}
-		for _, file := range files {
-			include, err := workspaceOwnsFile(engine, workspaceID, file.Path)
+		seen := map[string]bool{}
+		for _, root := range roots {
+			files, err := listWorkspaceFiles(current, root)
 			if err != nil {
-				return nil, fmt.Errorf("resolving %s in workspace %s: %w", file.Path, workspaceID, err)
+				return nil, fmt.Errorf("listing %s in workspace %s: %w", root, workspaceID, err)
 			}
-			if !include {
-				continue
-			}
-
-			data, err := current.Read(file.Path)
-			if err != nil {
-				if errors.Is(err, state.ErrNotFound) {
+			for _, file := range files {
+				if seen[file.Path] {
 					continue
 				}
-				return nil, fmt.Errorf("reading %s in workspace %s: %w", file.Path, workspaceID, err)
-			}
+				seen[file.Path] = true
 
-			status := subagent.Parse(file.Path, data)
-			if !status.Parsed {
-				continue
+				include, err := workspaceOwnsFile(engine, workspaceID, file.Path)
+				if err != nil {
+					return nil, fmt.Errorf("resolving %s in workspace %s: %w", file.Path, workspaceID, err)
+				}
+				if !include {
+					continue
+				}
+
+				data, err := current.Read(file.Path)
+				if err != nil {
+					if errors.Is(err, state.ErrNotFound) {
+						continue
+					}
+					return nil, fmt.Errorf("reading %s in workspace %s: %w", file.Path, workspaceID, err)
+				}
+
+				status := subagent.Parse(file.Path, data)
+				if !status.KnownStatus {
+					continue
+				}
+				entries = append(entries, subagentListEntry{
+					Workspace: workspaceID,
+					Path:      file.Path,
+					ModTime:   file.ModTime,
+					Status:    status,
+				})
 			}
-			entries = append(entries, subagentListEntry{
-				Workspace: workspaceID,
-				Path:      file.Path,
-				ModTime:   file.ModTime,
-				Status:    status,
-			})
 		}
 	}
 
@@ -270,4 +293,12 @@ func normalizeSubagentListRoot(root string) string {
 		root = "/" + root
 	}
 	return path.Clean(root)
+}
+
+func subagentListRoots(root string) []string {
+	root = normalizeSubagentListRoot(root)
+	if root != defaultSubagentListRoot {
+		return []string{root}
+	}
+	return append([]string(nil), defaultSubagentStatusRoots...)
 }

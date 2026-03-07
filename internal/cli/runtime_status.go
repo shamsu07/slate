@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -15,8 +16,20 @@ import (
 	"github.com/shxms/slate/pkg/config"
 )
 
+const (
+	runtimePIDReadAttempts = 5
+	runtimePIDReadDelay    = 25 * time.Millisecond
+)
+
+type runtimePIDInfo struct {
+	Present bool
+	PID     int
+	Live    bool
+	Stale   bool
+}
+
 func resolveRuntimeStatus(cfg config.Config) (statusOutput, error) {
-	out, err := loadRuntimeStatus(cfg)
+	out, pidInfo, statusInfo, err := loadRuntimeStatus(cfg)
 	if err != nil {
 		return out, err
 	}
@@ -24,11 +37,68 @@ func resolveRuntimeStatus(cfg config.Config) (statusOutput, error) {
 		out.HealthPath = strings.TrimSuffix(out.URL, "/") + "/_api/v1/health"
 		probeDaemonHealth(&out)
 	}
+	if !out.Running && out.Reachable {
+		out.Running = true
+		if out.PID == 0 {
+			out.PID = statusInfo.PID
+		}
+	}
+	if shouldCleanupRuntimeFiles(out, pidInfo, statusInfo) {
+		if err := cleanupRuntimeFiles(cfg); err != nil {
+			return out, err
+		}
+		return baseStatusOutput(cfg), nil
+	}
 	return out, nil
 }
 
-func loadRuntimeStatus(cfg config.Config) (statusOutput, error) {
-	out := statusOutput{
+func loadRuntimeStatus(cfg config.Config) (statusOutput, runtimePIDInfo, daemon.StatusInfo, error) {
+	out := baseStatusOutput(cfg)
+
+	statusInfo, err := readDaemonStatusInfo(cfg.SlateDir)
+	if err != nil {
+		return out, runtimePIDInfo{}, daemon.StatusInfo{}, err
+	}
+	if statusInfo.PID != 0 || statusInfo.URL != "" || statusInfo.MountStatus != "" || statusInfo.ReadyAt != "" || statusInfo.MountPoint != "" || statusInfo.MountError != "" {
+		out.StatusFileExists = true
+		out.URL = statusInfo.URL
+		out.MountPoint = statusInfo.MountPoint
+		out.MountStatus = statusInfo.MountStatus
+		out.MountRequired = statusInfo.MountRequired
+		out.MountError = statusInfo.MountError
+		out.ReadyAt = statusInfo.ReadyAt
+	}
+
+	pidInfo, err := readRuntimePID(cfg.PIDPath())
+	if err != nil {
+		return out, runtimePIDInfo{}, statusInfo, err
+	}
+	out.PIDFilePresent = pidInfo.Present
+	if pidInfo.Live {
+		out.Running = true
+		out.PID = pidInfo.PID
+	} else if statusInfo.PID > 0 {
+		live, err := processRunning(statusInfo.PID)
+		if err != nil {
+			return out, pidInfo, statusInfo, err
+		}
+		if live {
+			out.Running = true
+			out.PID = statusInfo.PID
+		}
+	}
+	if out.PID == 0 && statusInfo.PID > 0 {
+		out.PID = statusInfo.PID
+	}
+	if out.URL == "" && (out.Running || out.StatusFileExists) {
+		out.URL = defaultDaemonURL(cfg.WebDAVPort)
+	}
+
+	return out, pidInfo, statusInfo, nil
+}
+
+func baseStatusOutput(cfg config.Config) statusOutput {
+	return statusOutput{
 		Version:          config.Version,
 		MountRequired:    false,
 		SlateDir:         cfg.SlateDir,
@@ -39,54 +109,98 @@ func loadRuntimeStatus(cfg config.Config) (statusOutput, error) {
 		AllowHTTPActions: cfg.AllowHTTPActions,
 		ActionPolicy:     cfg.ActionPolicy,
 	}
+}
 
-	data, err := os.ReadFile(cfg.PIDPath())
+func readDaemonStatusInfo(slateDir string) (daemon.StatusInfo, error) {
+	var info daemon.StatusInfo
+
+	data, err := os.ReadFile(daemonStatusPath(slateDir))
 	if err != nil {
 		if os.IsNotExist(err) {
-			_ = cleanupRuntimeFiles(cfg)
-			return out, nil
+			return info, nil
 		}
-		return out, err
+		return info, err
 	}
-	out.PIDFilePresent = true
+	if err := json.Unmarshal(data, &info); err != nil {
+		return daemon.StatusInfo{}, nil
+	}
+	return info, nil
+}
 
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil {
-		_ = cleanupRuntimeFiles(cfg)
-		return out, nil
+func readRuntimePID(pidPath string) (runtimePIDInfo, error) {
+	var info runtimePIDInfo
+
+	for attempt := 0; attempt < runtimePIDReadAttempts; attempt++ {
+		data, err := os.ReadFile(pidPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return runtimePIDInfo{}, nil
+			}
+			return info, err
+		}
+		info.Present = true
+
+		pidText := strings.TrimSpace(string(data))
+		if pidText == "" {
+			if attempt < runtimePIDReadAttempts-1 {
+				time.Sleep(runtimePIDReadDelay)
+				continue
+			}
+			return info, nil
+		}
+
+		pid, err := strconv.Atoi(pidText)
+		if err != nil {
+			if attempt < runtimePIDReadAttempts-1 {
+				time.Sleep(runtimePIDReadDelay)
+				continue
+			}
+			return info, nil
+		}
+		info.PID = pid
+
+		live, err := processRunning(pid)
+		if err != nil {
+			return info, err
+		}
+		info.Live = live
+		info.Stale = !live
+		return info, nil
 	}
 
+	return info, nil
+}
+
+func processRunning(pid int) (bool, error) {
+	if pid <= 0 {
+		return false, nil
+	}
 	proc, err := os.FindProcess(pid)
-	if err != nil || proc.Signal(syscall.Signal(0)) != nil {
-		_ = cleanupRuntimeFiles(cfg)
-		return out, nil
+	if err != nil {
+		return false, nil
 	}
-
-	out.Running = true
-	out.PID = pid
-
-	statusData, err := os.ReadFile(daemonStatusPath(cfg.SlateDir))
-	if err == nil {
-		out.StatusFileExists = true
-		var info daemon.StatusInfo
-		if json.Unmarshal(statusData, &info) == nil {
-			out.URL = info.URL
-			out.MountPoint = info.MountPoint
-			out.MountStatus = info.MountStatus
-			out.MountRequired = info.MountRequired
-			out.MountError = info.MountError
-			out.ReadyAt = info.ReadyAt
-		}
+	err = proc.Signal(syscall.Signal(0))
+	if err == nil || errors.Is(err, syscall.EPERM) {
+		return true, nil
 	}
-	if out.URL == "" {
-		out.URL = defaultDaemonURL(cfg.WebDAVPort)
-	}
+	return false, nil
+}
 
-	return out, nil
+func shouldCleanupRuntimeFiles(out statusOutput, pidInfo runtimePIDInfo, statusInfo daemon.StatusInfo) bool {
+	if out.Running || out.Reachable {
+		return false
+	}
+	if pidInfo.Stale {
+		return true
+	}
+	if pidInfo.Present {
+		return false
+	}
+	return out.StatusFileExists && statusInfo.PID > 0
 }
 
 func preferredDaemonURL(cfg config.Config) string {
-	out, err := loadRuntimeStatus(cfg)
+	out, _, _, err := loadRuntimeStatus(cfg)
 	if err != nil {
 		return defaultDaemonURL(cfg.WebDAVPort)
 	}

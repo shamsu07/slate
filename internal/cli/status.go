@@ -38,8 +38,10 @@ type statusOutput struct {
 }
 
 var statusCmd = &cobra.Command{
-	Use:   "status",
-	Short: "Show slate daemon status",
+	Use:     "status",
+	Short:   "Show slate daemon status",
+	Long:    "Show whether the daemon process exists, whether status.json is present, and whether the local HTTP API is reachable.",
+	Example: "  slate status --json\n  slate --slate-dir /tmp/slate-dev status",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := config.Load(cfgSlateDir)
 		if err != nil {
@@ -74,7 +76,11 @@ func printStatus(cmd *cobra.Command, out statusOutput) error {
 		return nil
 	}
 
-	fmt.Fprintf(cmd.OutOrStdout(), "Slate daemon is running (PID %d)\n", out.PID)
+	if out.PID > 0 {
+		fmt.Fprintf(cmd.OutOrStdout(), "Slate daemon is running (PID %d)\n", out.PID)
+	} else {
+		fmt.Fprintln(cmd.OutOrStdout(), "Slate daemon is running")
+	}
 	if out.URL != "" {
 		fmt.Fprintf(cmd.OutOrStdout(), "  URL:       %s\n", out.URL)
 	}

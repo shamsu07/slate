@@ -1,0 +1,22 @@
+{
+  "score": 8,
+  "coordination_worked": true,
+  "workspace_isolation_clear": true,
+  "how_you_found_workspace_feature": "Top-level `./slate --help` exposed the global `--workspace` flag, and `/mem/CLAUDE.md` reinforced how to use it. `QUICKSTART.md` covered basic CLI usage but did not mention workspaces.",
+  "friction_points": [
+    "`QUICKSTART.md` did not mention named workspaces, so multi-agent isolation was discovered from help text rather than the one-page guide.",
+    "`slate init` was required before first use, so the first interaction was not fully zero-config.",
+    "`slate subagent list --json` parsed ordinary markdown files like `plan.md`, `project_brief.md`, and `bootstrap.md` as status-like entries, which made coordinator discovery noisy.",
+    "After discovering a worker result, I still had to manually switch to `--workspace worker-1` to read the result; there is no first-class follow-the-result workflow."
+  ],
+  "what_worked": [
+    "The global `--workspace` flag made it possible to keep coordinator and worker state separate without extra setup.",
+    "Per-workspace `/mem/CLAUDE.md` gave enough operating guidance for a fresh agent to orient itself from Slate alone.",
+    "`slate bootstrap subagent` produced a usable handoff template with context files and a progress path.",
+    "The worker could publish progress and completion through a simple status file, and the coordinator could rediscover that via `slate subagent status` and `slate subagent list`.",
+    "Direct CLI file operations were enough; the daemon was not required for this coordination pattern."
+  ],
+  "missing_feature": "A first-class task object or inbox/outbox primitive that links task spec, status, result path, and workspace without relying on free-form markdown conventions.",
+  "biggest_fix": "Make delegated-task discovery structured and noise-free: `subagent list` should only return explicit task/status records, not any markdown file that happens to contain `key: value` lines.",
+  "raw_notes": "I used two named workspaces, `coordinator` and `worker-1`. The coordinator wrote a project brief, plan, and progress in its workspace, then wrote a worker brief, task spec, bootstrap note, and pending status into `worker-1`. The simulated worker read only its workspace files, updated `/mem/session/subagents/worker-1.md`, wrote `/mem/session/results/worker-1.md`, and marked itself complete. The coordinator then rediscovered completion through Slate, aggregated the result, and wrote a final summary back into the coordinator workspace."
+}

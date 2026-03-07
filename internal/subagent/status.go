@@ -26,16 +26,33 @@ func Parse(path string, data []byte) Status {
 	}
 
 	scanner := bufio.NewScanner(bytes.NewReader(data))
+	inFence := false
+	started := false
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
 		}
+		if isFenceDelimiter(line) {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if !started && isIgnorableStatusPreamble(line) {
+			continue
+		}
 		line = trimBullet(line)
 		key, value, ok := splitField(line)
 		if !ok {
+			if !started {
+				out.Fields = nil
+				return out
+			}
 			continue
 		}
+		started = true
 		out.Parsed = true
 		out.Fields[key] = value
 		switch key {
@@ -58,6 +75,18 @@ func Parse(path string, data []byte) Status {
 		out.Fields = nil
 	}
 	return out
+}
+
+func isFenceDelimiter(line string) bool {
+	return strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~")
+}
+
+func isIgnorableStatusPreamble(line string) bool {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return true
+	}
+	return strings.HasPrefix(line, "#")
 }
 
 func trimBullet(line string) string {

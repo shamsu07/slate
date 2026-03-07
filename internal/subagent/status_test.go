@@ -28,3 +28,26 @@ result_path: /mem/results/a.md
 		t.Fatalf("unexpected result_path: %q", status.ResultPath)
 	}
 }
+
+func TestParseIgnoresInstructionalPreamble(t *testing.T) {
+	status := Parse("/mem/CLAUDE.md", []byte(`
+# Shared subagent status convention
+cat <<'EOF' | slate write /mem/session/subagents/worker-1.md
+status: in_progress
+updated_at: 2026-03-07T12:00:00Z
+task: investigate api
+EOF
+`))
+
+	if status.Parsed {
+		t.Fatalf("expected instructional file to stay unparsed, got %+v", status)
+	}
+}
+
+func TestParseIgnoresCodeFenceExamples(t *testing.T) {
+	status := Parse("/mem/session/bootstrap.md", []byte("# Example\n```bash\nstatus: blocked\ntask: investigate api\n```\n"))
+
+	if status.Parsed {
+		t.Fatalf("expected fenced example to stay unparsed, got %+v", status)
+	}
+}

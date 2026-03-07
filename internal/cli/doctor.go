@@ -16,8 +16,9 @@ type doctorCheck struct {
 }
 
 var doctorCmd = &cobra.Command{
-	Use:   "doctor",
-	Short: "Diagnose local Slate readiness and next steps",
+	Use:     "doctor",
+	Short:   "Diagnose local Slate readiness and next steps",
+	Example: "  slate doctor\n  slate --slate-dir /tmp/slate-dev doctor",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := config.Load(cfgSlateDir)
 		if err != nil {
