@@ -307,3 +307,43 @@ func TestVFSPathValidation(t *testing.T) {
 		t.Fatal("expected error for .. in path")
 	}
 }
+
+func TestVFSSearch(t *testing.T) {
+	v := newTestVFS(t)
+
+	if err := v.Write("/mem/a.md", []byte("hello\nneedle here\nbye")); err != nil {
+		t.Fatalf("write a.md: %v", err)
+	}
+	if err := v.Write("/mem/notes/b.md", []byte("needle once\nneedle twice")); err != nil {
+		t.Fatalf("write b.md: %v", err)
+	}
+
+	matches, err := v.Search("/mem", "needle", 10)
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if len(matches) != 3 {
+		t.Fatalf("got %d matches, want 3", len(matches))
+	}
+	if matches[0].Path != "/mem/a.md" || matches[0].Line != 2 {
+		t.Fatalf("unexpected first match: %+v", matches[0])
+	}
+	if matches[1].Path != "/mem/notes/b.md" || matches[1].Line != 1 {
+		t.Fatalf("unexpected second match: %+v", matches[1])
+	}
+	if matches[2].Path != "/mem/notes/b.md" || matches[2].Line != 2 {
+		t.Fatalf("unexpected third match: %+v", matches[2])
+	}
+}
+
+func TestVFSSearchRejectsHistoryPath(t *testing.T) {
+	v := newTestVFS(t)
+
+	_, err := v.Search("/.history/HEAD~1/mem", "needle", 10)
+	if err == nil {
+		t.Fatal("expected error for history search")
+	}
+	if !errors.Is(err, state.ErrPathInvalid) {
+		t.Fatalf("expected ErrPathInvalid, got %v", err)
+	}
+}

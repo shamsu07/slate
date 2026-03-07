@@ -16,11 +16,13 @@ var rootCmd = &cobra.Command{
 func init() {
 	rootCmd.PersistentFlags().StringVar(&cfgSlateDir, "slate-dir", "", "slate data directory (default: ~/.slate)")
 	rootCmd.AddCommand(initCmd)
+	rootCmd.AddCommand(bootstrapCmd)
 	rootCmd.AddCommand(daemonCmd)
 	rootCmd.AddCommand(statusCmd)
 	rootCmd.AddCommand(historyCmd)
 	rootCmd.AddCommand(restoreCmd)
 	rootCmd.AddCommand(lsCmd)
+	rootCmd.AddCommand(searchCmd)
 	rootCmd.AddCommand(readCmd)
 	rootCmd.AddCommand(writeCmd)
 	rootCmd.AddCommand(rmCmd)

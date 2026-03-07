@@ -3,8 +3,11 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -35,6 +38,10 @@ func executeCmdErr(t *testing.T, args ...string) (string, error) {
 func executeCmdWithInputErr(t *testing.T, input string, args ...string) (string, error) {
 	t.Helper()
 	writeFromStdin = false
+	searchLimit = 50
+	searchJSON = false
+	bootstrapProgressPath = "/mem/session/subagents/progress.md"
+	bootstrapContextPaths = nil
 	statusJSON = false
 	daemonPort = 0
 	historyLimit = 20
@@ -138,6 +145,56 @@ func TestCLIWriteFromStdinAndRemove(t *testing.T) {
 	}
 }
 
+func TestCLIWriteAutoReadsPipedStdinWithoutFlag(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+
+	executeCmdWithInput(t, "line 1\nline 2\n", "write", "--slate-dir", dir, "/mem/auto-stdin.md")
+
+	readOut := executeCmd(t, "read", "--slate-dir", dir, "/mem/auto-stdin.md")
+	if readOut != "line 1\nline 2\n" {
+		t.Fatalf("unexpected read output: %q", readOut)
+	}
+}
+
+func TestCLISearch(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/search-a.md", "alpha\nneedle\nomega")
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/search-b.md", "needle twice\nneedle again")
+
+	out := executeCmd(t, "search", "--slate-dir", dir, "needle")
+	if !strings.Contains(out, "/mem/search-a.md:2:needle") {
+		t.Fatalf("expected first search result, got: %s", out)
+	}
+	if !strings.Contains(out, "/mem/search-b.md:1:needle twice") {
+		t.Fatalf("expected second search result, got: %s", out)
+	}
+}
+
+func TestCLISearchJSON(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/search-json.md", "needle here")
+
+	out := executeCmd(t, "search", "--slate-dir", dir, "--json", "needle")
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("decode search json: %v", err)
+	}
+	if payload["query"] != "needle" {
+		t.Fatalf("unexpected query: %v", payload["query"])
+	}
+	matches := payload["matches"].([]any)
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 match, got %d", len(matches))
+	}
+	first := matches[0].(map[string]any)
+	if first["path"] != "/mem/search-json.md" {
+		t.Fatalf("unexpected match path: %v", first["path"])
+	}
+}
+
 func TestStatusJSONNotRunning(t *testing.T) {
 	dir := t.TempDir()
 	out := executeCmd(t, "status", "--slate-dir", dir, "--json")
@@ -156,6 +213,86 @@ func TestStatusJSONNotRunning(t *testing.T) {
 	}
 	if payload["db_path"] == "" || payload["config_path"] == "" || payload["pid_path"] == "" {
 		t.Fatalf("expected operator paths in status output, got: %v", payload)
+	}
+	if payload["reachable"] != false {
+		t.Fatalf("expected reachable=false, got: %v", payload["reachable"])
+	}
+}
+
+func TestStatusJSONReachable(t *testing.T) {
+	dir := t.TempDir()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_api/v1/health" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer server.Close()
+
+	if err := os.WriteFile(filepath.Join(dir, "slate.pid"), []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+		t.Fatalf("write pid: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "status.json"), []byte(`{"pid":`+strconv.Itoa(os.Getpid())+`,"url":"`+server.URL+`"}`), 0600); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+
+	out := executeCmd(t, "status", "--slate-dir", dir, "--json")
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("decode status json: %v", err)
+	}
+	if payload["running"] != true {
+		t.Fatalf("expected running=true, got: %v", payload["running"])
+	}
+	if payload["reachable"] != true {
+		t.Fatalf("expected reachable=true, got: %v", payload["reachable"])
+	}
+	if payload["health_state"] != "ok" {
+		t.Fatalf("expected health_state=ok, got: %v", payload["health_state"])
+	}
+	if payload["health_path"] != server.URL+"/_api/v1/health" {
+		t.Fatalf("unexpected health_path: %v", payload["health_path"])
+	}
+}
+
+func TestStatusJSONUnreachable(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "slate.pid"), []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+		t.Fatalf("write pid: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "status.json"), []byte(`{"pid":`+strconv.Itoa(os.Getpid())+`,"url":"http://127.0.0.1:1"}`), 0600); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+
+	out := executeCmd(t, "status", "--slate-dir", dir, "--json")
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("decode status json: %v", err)
+	}
+	if payload["running"] != true {
+		t.Fatalf("expected running=true, got: %v", payload["running"])
+	}
+	if payload["reachable"] != false {
+		t.Fatalf("expected reachable=false, got: %v", payload["reachable"])
+	}
+	if payload["health_error"] == "" {
+		t.Fatalf("expected health_error, got: %v", payload)
+	}
+}
+
+func TestBootstrapSubagent(t *testing.T) {
+	dir := t.TempDir()
+	out := executeCmd(t, "bootstrap", "subagent", "--slate-dir", dir, "--progress", "/mem/session/workers/a.md", "--context", "/mem/session/plan.md", "--context", "/mem/session/notes.md")
+
+	if !strings.Contains(out, `slate --slate-dir "`+dir+`" status --json`) {
+		t.Fatalf("expected status command in output, got: %s", out)
+	}
+	if !strings.Contains(out, "/mem/session/workers/a.md") {
+		t.Fatalf("expected progress path in output, got: %s", out)
+	}
+	if !strings.Contains(out, "/mem/session/plan.md") || !strings.Contains(out, "/mem/session/notes.md") {
+		t.Fatalf("expected context paths in output, got: %s", out)
 	}
 }
 

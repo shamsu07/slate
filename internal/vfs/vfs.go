@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"bytes"
 	"fmt"
 	"sort"
 	"strconv"
@@ -45,6 +46,12 @@ type VFS struct {
 	providers map[string]provider.Provider
 	engine    *state.Engine
 	sessionID string
+}
+
+type SearchMatch struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Text string `json:"text"`
 }
 
 func New(engine *state.Engine, sessionID string, providers map[string]provider.Provider) *VFS {
@@ -278,6 +285,31 @@ func (v *VFS) Rename(oldPath, newPath string) error {
 	return nil
 }
 
+func (v *VFS) Search(rootPath, query string, limit int) ([]SearchMatch, error) {
+	rootPath = cleanPath(rootPath)
+	if err := validatePath(rootPath); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(query) == "" {
+		return nil, fmt.Errorf("%w: search query must not be empty", state.ErrPathInvalid)
+	}
+	if _, ok := parseHistoryPath(rootPath); ok {
+		return nil, fmt.Errorf("%w: search does not support history paths", state.ErrPathInvalid)
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if err := v.ValidateWorkspacePath(rootPath); err != nil {
+		return nil, err
+	}
+
+	matches := make([]SearchMatch, 0, min(limit, 16))
+	if err := v.searchPath(rootPath, query, limit, &matches); err != nil {
+		return nil, err
+	}
+	return matches, nil
+}
+
 // History helpers
 
 func (v *VFS) statHistory(ref *historyRef) (*state.FileMeta, error) {
@@ -368,6 +400,58 @@ func (v *VFS) providerPathHint() string {
 	}
 	sort.Strings(prefixes)
 	return strings.Join(prefixes, " or ")
+}
+
+func (v *VFS) searchPath(path, query string, limit int, matches *[]SearchMatch) error {
+	if len(*matches) >= limit {
+		return nil
+	}
+
+	if v.IsDir(path) {
+		entries, err := v.List(path)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if path == "/" && entry.Name == historyPrefix {
+				continue
+			}
+			child := joinPath(path, entry.Name)
+			if err := v.searchPath(child, query, limit, matches); err != nil {
+				return err
+			}
+			if len(*matches) >= limit {
+				return nil
+			}
+		}
+		return nil
+	}
+
+	data, err := v.Read(path)
+	if err != nil {
+		return err
+	}
+	for i, line := range bytes.Split(data, []byte{'\n'}) {
+		if len(*matches) >= limit {
+			return nil
+		}
+		text := string(line)
+		if strings.Contains(text, query) {
+			*matches = append(*matches, SearchMatch{
+				Path: path,
+				Line: i + 1,
+				Text: text,
+			})
+		}
+	}
+	return nil
+}
+
+func joinPath(base, name string) string {
+	if base == "/" {
+		return "/" + name
+	}
+	return base + "/" + name
 }
 
 func parseHistoryPath(fullPath string) (*historyRef, bool) {

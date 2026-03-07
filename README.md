@@ -46,18 +46,26 @@ Slate includes direct file commands so agents can work without a WebDAV mount:
 
 ```bash
 slate ls /mem
+slate search "todo" /mem
 slate read /mem/CLAUDE.md
 slate cat /mem/CLAUDE.md
 slate write /mem/notes.md "hello"
-echo "from stdin" | slate write /mem/stdin.md --stdin
+cat <<'EOF' | slate write /mem/stdin.md
+from stdin
+second line
+EOF
+echo "from stdin" | slate write /mem/stdin.md
 slate rm /mem/stdin.md
 slate history /mem/notes.md --json
 slate restore /mem/notes.md --head 1
 slate restore /mem/notes.md --commit COMMIT_ID
 slate status --json
+slate bootstrap subagent --progress /mem/session/subagents/worker-1.md --context /mem/plan.md
 ```
 
 `slate status --json` reads the local readiness file written by the daemon and reports operator details such as the DB path, config path, PID path, active action policy, and mount state.
+`slate write` accepts either an inline content argument or piped stdin. `--stdin` is still available when you want to force stdin mode explicitly.
+`slate search` searches current workspace files without requiring the mount. `slate bootstrap subagent` prints a compact instruction block for delegated agents.
 
 ## API
 
@@ -77,6 +85,7 @@ curl -X DELETE http://localhost:36587/_api/v1/files/mem/notes.md
 
 # List and inspect
 curl http://localhost:36587/_api/v1/ls/mem
+curl "http://localhost:36587/_api/v1/search/mem?q=todo"
 curl http://localhost:36587/_api/v1/stat/mem/notes.md
 curl http://localhost:36587/_api/v1/history/mem/notes.md?limit=10
 curl http://localhost:36587/_api/v1/version/mem/notes.md?commit=COMMIT_ID
@@ -153,6 +162,11 @@ Errors are machine-readable:
 - the discovery endpoint path
 
 This is intended for agents as well as humans.
+
+For local readiness checks, `slate status --json` now distinguishes:
+- whether the daemon process is running
+- whether the daemon status file exists
+- whether the local API is actually reachable
 
 ## Architecture
 

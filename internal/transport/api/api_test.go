@@ -148,6 +148,10 @@ func TestAPIDiscovery(t *testing.T) {
 		t.Fatalf("unexpected actions audit path: %v", actionsAudit["path"])
 	}
 	files := m["files"].(map[string]any)
+	search := files["search"].(map[string]any)
+	if search["path"] != "/_api/v1/search/{path...}" {
+		t.Fatalf("unexpected search path: %v", search["path"])
+	}
 	restore := files["restore"].(map[string]any)
 	if restore["path"] != "/_api/v1/restore/{path...}" {
 		t.Fatalf("unexpected restore path: %v", restore["path"])
@@ -172,6 +176,9 @@ func TestAPIHelp(t *testing.T) {
 	}
 	if !strings.Contains(body, "/_api/v1/actions/exec") {
 		t.Fatalf("missing actions in help body: %q", body)
+	}
+	if !strings.Contains(body, "/_api/v1/search/{path...}?q=QUERY") {
+		t.Fatalf("missing search in help body: %q", body)
 	}
 }
 
@@ -296,6 +303,46 @@ func TestAPIList(t *testing.T) {
 	entries := m["entries"].([]any)
 	if len(entries) < 2 {
 		t.Fatalf("expected at least 2 entries, got %d", len(entries))
+	}
+}
+
+func TestAPISearch(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/search/a.md", "alpha\nneedle")
+	doReq(t, h, "PUT", "/_api/v1/files/mem/search/b.md", "needle twice")
+
+	w := doReq(t, h, "GET", "/_api/v1/search/mem/search?q=needle", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["path"] != "/mem/search" {
+		t.Fatalf("unexpected path: %v", m["path"])
+	}
+	matches := m["matches"].([]any)
+	if len(matches) != 2 {
+		t.Fatalf("expected 2 matches, got %d", len(matches))
+	}
+	first := matches[0].(map[string]any)
+	if first["path"] != "/mem/search/a.md" {
+		t.Fatalf("unexpected first match: %v", first)
+	}
+}
+
+func TestAPISearchRequiresQuery(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	w := doReq(t, h, "GET", "/_api/v1/search/mem", "")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["error"] != "missing_parameter" {
+		t.Fatalf("expected missing_parameter, got %v", m["error"])
+	}
+	if m["parameter"] != "q" {
+		t.Fatalf("expected parameter=q, got %v", m["parameter"])
 	}
 }
 

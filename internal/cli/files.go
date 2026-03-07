@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"bufio"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/shxms/slate/internal/provider"
 	"github.com/shxms/slate/internal/provider/memory"
@@ -86,20 +88,27 @@ var writeCmd = &cobra.Command{
 		}
 
 		var data []byte
+		input := cmd.InOrStdin()
 		switch {
 		case writeFromStdin:
-			body, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), maxCLIWriteBytes+1))
+			body, err := readCLIWriteInput(input)
 			if err != nil {
-				return fmt.Errorf("reading stdin: %w", err)
-			}
-			if len(body) > maxCLIWriteBytes {
-				return fmt.Errorf("stdin content exceeds %d bytes", maxCLIWriteBytes)
+				return err
 			}
 			data = body
 		case len(args) == 2:
 			data = []byte(args[1])
+		case shouldAutoReadStdin(input):
+			body, ok, err := maybeReadCLIWriteInput(input)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return fmt.Errorf("missing content; provide a value argument or pipe stdin")
+			}
+			data = body
 		default:
-			return fmt.Errorf("missing content; provide a value argument or use --stdin")
+			return fmt.Errorf("missing content; provide a value argument or pipe stdin")
 		}
 
 		cfg, err := config.Load(cfgSlateDir)
@@ -143,7 +152,7 @@ var rmCmd = &cobra.Command{
 }
 
 func init() {
-	writeCmd.Flags().BoolVar(&writeFromStdin, "stdin", false, "read file content from stdin")
+	writeCmd.Flags().BoolVar(&writeFromStdin, "stdin", false, "read file content from stdin explicitly (optional when stdin is piped)")
 }
 
 func openWorkspace(cfg config.Config) (*state.Engine, *vfs.VFS, error) {
@@ -156,4 +165,42 @@ func openWorkspace(cfg config.Config) (*state.Engine, *vfs.VFS, error) {
 		mem.Prefix(): mem,
 	})
 	return engine, workspace, nil
+}
+
+func shouldAutoReadStdin(r io.Reader) bool {
+	if f, ok := r.(*os.File); ok {
+		info, err := f.Stat()
+		if err != nil {
+			return false
+		}
+		return info.Mode()&os.ModeCharDevice == 0
+	}
+	return true
+}
+
+func maybeReadCLIWriteInput(r io.Reader) ([]byte, bool, error) {
+	reader := bufio.NewReader(io.LimitReader(r, maxCLIWriteBytes+1))
+	if _, err := reader.Peek(1); err != nil {
+		if err == io.EOF {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("reading stdin: %w", err)
+	}
+
+	body, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, false, fmt.Errorf("reading stdin: %w", err)
+	}
+	if len(body) > maxCLIWriteBytes {
+		return nil, false, fmt.Errorf("stdin content exceeds %d bytes", maxCLIWriteBytes)
+	}
+	return body, true, nil
+}
+
+func readCLIWriteInput(r io.Reader) ([]byte, error) {
+	body, _, err := maybeReadCLIWriteInput(r)
+	if err != nil {
+		return nil, err
+	}
+	return body, nil
 }

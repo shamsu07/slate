@@ -89,6 +89,8 @@ func (h *Handler) registerRoutes() {
 
 	h.mux.HandleFunc("GET /_api/v1/stat/{path...}", h.handleStat)
 	h.mux.HandleFunc("GET /_api/v1/ls/{path...}", h.handleList)
+	h.mux.HandleFunc("GET /_api/v1/search", h.handleSearch)
+	h.mux.HandleFunc("GET /_api/v1/search/{path...}", h.handleSearch)
 
 	h.mux.HandleFunc("GET /_api/v1/history/{path...}", h.handleHistory)
 	h.mux.HandleFunc("GET /_api/v1/version/{path...}", h.handleVersion)
@@ -159,6 +161,15 @@ func (h *Handler) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 				"method":      http.MethodGet,
 				"path":        "/_api/v1/ls/{path...}",
 				"description": "List directory entries",
+			},
+			"search": map[string]any{
+				"method":      http.MethodGet,
+				"path":        "/_api/v1/search/{path...}",
+				"description": "Search current workspace files under one path",
+				"query": map[string]any{
+					"q":     "required string search query",
+					"limit": "optional integer, capped by query_limit_max",
+				},
 			},
 			"stat": map[string]any{
 				"method":      http.MethodGet,
@@ -234,6 +245,7 @@ Files:
 - PUT    /_api/v1/files/{path...}
 - DELETE /_api/v1/files/{path...}
 - GET    /_api/v1/ls/{path...}
+- GET    /_api/v1/search/{path...}?q=QUERY
 - GET    /_api/v1/stat/{path...}
 - GET    /_api/v1/history/{path...}?limit=10
 - GET    /_api/v1/version/{path...}?commit=COMMIT_ID
@@ -443,6 +455,32 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		out[i] = entry{Name: e.Name, IsDir: e.IsDir, Size: e.Size, ModTime: e.ModTime}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"entries": out})
+}
+
+func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
+	path := "/mem"
+	if raw := r.PathValue("path"); raw != "" {
+		path = "/" + raw
+	}
+	query := r.URL.Query().Get("q")
+	if strings.TrimSpace(query) == "" {
+		writeErrorPayload(w, http.StatusBadRequest, "missing_parameter", "missing q query parameter", map[string]any{
+			"path":      path,
+			"parameter": "q",
+		})
+		return
+	}
+
+	matches, err := h.vfs.Search(path, query, parseLimit(r, 50))
+	if err != nil {
+		writePathError(w, err, path)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":    path,
+		"query":   query,
+		"matches": matches,
+	})
 }
 
 func (h *Handler) handleHistory(w http.ResponseWriter, r *http.Request) {

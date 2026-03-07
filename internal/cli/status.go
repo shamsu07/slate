@@ -3,11 +3,13 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/shxms/slate/internal/daemon"
 	"github.com/shxms/slate/pkg/config"
@@ -17,20 +19,26 @@ import (
 var statusJSON bool
 
 type statusOutput struct {
-	Running bool   `json:"running"`
-	PID     int    `json:"pid,omitempty"`
-	URL     string `json:"url,omitempty"`
-	Version string `json:"version"`
+	Running   bool   `json:"running"`
+	Reachable bool   `json:"reachable"`
+	PID       int    `json:"pid,omitempty"`
+	URL       string `json:"url,omitempty"`
+	Version   string `json:"version"`
 
 	MountPoint  string `json:"mount_point,omitempty"`
 	MountStatus string `json:"mount_status,omitempty"`
 	MountError  string `json:"mount_error,omitempty"`
 	ReadyAt     string `json:"ready_at,omitempty"`
+	HealthPath  string `json:"health_path,omitempty"`
+	HealthState string `json:"health_state,omitempty"`
+	HealthError string `json:"health_error,omitempty"`
 
 	SlateDir         string              `json:"slate_dir"`
 	DBPath           string              `json:"db_path"`
 	ConfigPath       string              `json:"config_path"`
 	PIDPath          string              `json:"pid_path"`
+	PIDFilePresent   bool                `json:"pid_file_present"`
+	StatusFileExists bool                `json:"status_file_present"`
 	WebDAVPort       int                 `json:"webdav_port"`
 	AllowHTTPActions bool                `json:"allow_http_actions"`
 	ActionPolicy     config.ActionPolicy `json:"action_policy,omitempty"`
@@ -64,6 +72,7 @@ var statusCmd = &cobra.Command{
 			}
 			return err
 		}
+		out.PIDFilePresent = true
 
 		pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
 		if err != nil {
@@ -82,6 +91,7 @@ var statusCmd = &cobra.Command{
 
 		statusData, err := os.ReadFile(daemonStatusPath(cfg.SlateDir))
 		if err == nil {
+			out.StatusFileExists = true
 			var info daemon.StatusInfo
 			if json.Unmarshal(statusData, &info) == nil {
 				out.URL = info.URL
@@ -90,6 +100,13 @@ var statusCmd = &cobra.Command{
 				out.MountError = info.MountError
 				out.ReadyAt = info.ReadyAt
 			}
+		}
+		if out.URL == "" {
+			out.URL = fmt.Sprintf("http://127.0.0.1:%d", out.WebDAVPort)
+		}
+		if out.URL != "" {
+			out.HealthPath = strings.TrimSuffix(out.URL, "/") + "/_api/v1/health"
+			probeDaemonHealth(&out)
 		}
 
 		return printStatus(cmd, out)
@@ -132,6 +149,15 @@ func printStatus(cmd *cobra.Command, out statusOutput) error {
 	if out.ReadyAt != "" {
 		fmt.Fprintf(cmd.OutOrStdout(), "  ReadyAt:   %s\n", out.ReadyAt)
 	}
+	if out.HealthPath != "" {
+		if out.Reachable {
+			fmt.Fprintf(cmd.OutOrStdout(), "  API:       reachable (%s)\n", out.HealthState)
+		} else if out.HealthError != "" {
+			fmt.Fprintf(cmd.OutOrStdout(), "  API:       unreachable (%s)\n", out.HealthError)
+		} else {
+			fmt.Fprintf(cmd.OutOrStdout(), "  API:       unreachable\n")
+		}
+	}
 	fmt.Fprintf(cmd.OutOrStdout(), "  Data:      %s\n", out.SlateDir)
 	return nil
 }
@@ -148,4 +174,34 @@ func cleanupRuntimeFiles(cfg config.Config) error {
 		return err
 	}
 	return nil
+}
+
+func probeDaemonHealth(out *statusOutput) {
+	client := &http.Client{Timeout: 750 * time.Millisecond}
+	resp, err := client.Get(out.HealthPath)
+	if err != nil {
+		out.HealthError = err.Error()
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		out.HealthError = fmt.Sprintf("health returned %d", resp.StatusCode)
+		return
+	}
+
+	var payload struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		out.HealthError = fmt.Sprintf("health decode failed: %v", err)
+		return
+	}
+
+	out.Reachable = true
+	if payload.Status == "" {
+		out.HealthState = "ok"
+		return
+	}
+	out.HealthState = payload.Status
 }
