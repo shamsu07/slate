@@ -216,6 +216,104 @@ func TestWebDAVModTime(t *testing.T) {
 	}
 }
 
+func TestWebDAVMkcolRejectsUnsupportedEmptyDirectory(t *testing.T) {
+	_, addr := newTestTransport(t)
+
+	req, _ := http.NewRequest("MKCOL", addr+"/mem/empty", http.NoBody)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("MKCOL: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode < 400 {
+		t.Fatalf("expected MKCOL failure for unsupported empty directory, got %d", resp.StatusCode)
+	}
+}
+
+func TestWebDAVDeleteDirectoryRecursively(t *testing.T) {
+	_, addr := newTestTransport(t)
+
+	for path, body := range map[string]string{
+		"/mem/dir/a.txt":     "a",
+		"/mem/dir/sub/b.txt": "b",
+	} {
+		req, _ := http.NewRequest("PUT", addr+path, io.NopCloser(stringReader(body)))
+		req.ContentLength = int64(len(body))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("PUT %s: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			t.Fatalf("PUT %s status: %d", path, resp.StatusCode)
+		}
+	}
+
+	req, _ := http.NewRequest("DELETE", addr+"/mem/dir", http.NoBody)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("DELETE dir: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		t.Fatalf("DELETE dir status: %d", resp.StatusCode)
+	}
+
+	resp, err = http.Get(addr + "/mem/dir/sub/b.txt")
+	if err != nil {
+		t.Fatalf("GET deleted child: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected deleted child to be gone, got %d", resp.StatusCode)
+	}
+}
+
+func TestWebDAVRenameDirectory(t *testing.T) {
+	_, addr := newTestTransport(t)
+
+	req, _ := http.NewRequest("PUT", addr+"/mem/old/sub/file.txt", io.NopCloser(stringReader("rename me")))
+	req.ContentLength = int64(len("rename me"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("PUT: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		t.Fatalf("PUT status: %d", resp.StatusCode)
+	}
+
+	req, _ = http.NewRequest("MOVE", addr+"/mem/old", http.NoBody)
+	req.Header.Set("Destination", addr+"/mem/new")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("MOVE: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		t.Fatalf("MOVE status: %d", resp.StatusCode)
+	}
+
+	resp, err = http.Get(addr + "/mem/old/sub/file.txt")
+	if err != nil {
+		t.Fatalf("GET old path: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected old path gone, got %d", resp.StatusCode)
+	}
+
+	resp, err = http.Get(addr + "/mem/new/sub/file.txt")
+	if err != nil {
+		t.Fatalf("GET new path: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "rename me" {
+		t.Fatalf("unexpected renamed content: %q", body)
+	}
+}
+
 type stringReaderImpl struct {
 	s string
 	i int

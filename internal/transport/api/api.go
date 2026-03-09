@@ -153,6 +153,11 @@ func (h *Handler) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 			"description": "Built-in action contracts and request or response fields",
 			"items":       actionContracts(),
 		},
+		"stats": map[string]any{
+			"method":      http.MethodGet,
+			"path":        "/_api/v1/stats",
+			"description": "Workspace counters plus the latest visible commit and action metadata",
+		},
 		"files": map[string]any{
 			"read": map[string]any{
 				"method":      http.MethodGet,
@@ -284,6 +289,7 @@ Discovery:
 - GET /_api/v1/help
 - GET /_api/v1/actions
 - GET /_api/v1/health
+- GET /_api/v1/stats
 
 Workspace selection:
 - API callers can send X-Slate-Workspace: <name>
@@ -313,6 +319,13 @@ Notes:
 - /_api/v1/files/* is the direct resource interface for normal file IO
 - /_api/v1/actions/read and /_api/v1/actions/write are action-shaped equivalents for callers that only speak POST action invocations
 - mount_status=failed is non-fatal when mount_required=false
+
+Stats:
+- GET /_api/v1/stats
+
+Stats notes:
+- latest_commit includes the newest visible file write or delete with commit id, path, op, and timestamp
+- latest_action includes the newest visible action log with action_type, target, status, and finished_at
 
 Audit:
 - GET /_api/v1/audit
@@ -385,7 +398,21 @@ func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request) {
 		"action_count":     s.ActionCount,
 		"latest_commit_at": s.LatestCommitAt,
 		"latest_action_at": s.LatestActionAt,
-		"db_size_bytes":    dbSizeBytes,
+		"latest_commit": map[string]any{
+			"present":   s.LatestCommit.Present,
+			"id":        s.LatestCommit.ID,
+			"path":      s.LatestCommit.Path,
+			"op":        s.LatestCommit.Op,
+			"timestamp": s.LatestCommit.Timestamp,
+		},
+		"latest_action": map[string]any{
+			"present":     s.LatestAction.Present,
+			"action_type": s.LatestAction.ActionType,
+			"target":      s.LatestAction.Target,
+			"status":      s.LatestAction.Status,
+			"finished_at": s.LatestAction.FinishedAt,
+		},
+		"db_size_bytes": dbSizeBytes,
 	})
 }
 
@@ -433,6 +460,11 @@ func (h *Handler) handleActionExec(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := h.actions.WithVFS(workspace).Exec(req)
 	if err != nil {
+		var execErr *action.ExecError
+		if errors.As(err, &execErr) {
+			writeJSON(w, http.StatusOK, execErr.Result)
+			return
+		}
 		writeActionError(w, err, map[string]any{"action": "exec"})
 		return
 	}

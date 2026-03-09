@@ -2,10 +2,12 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -165,6 +167,10 @@ func TestAPIDiscovery(t *testing.T) {
 	if actionsRoot["path"] != "/_api/v1/actions" {
 		t.Fatalf("unexpected actions path: %v", actionsRoot["path"])
 	}
+	stats := m["stats"].(map[string]any)
+	if stats["path"] != "/_api/v1/stats" {
+		t.Fatalf("unexpected stats path: %v", stats["path"])
+	}
 	items := actionsRoot["items"].(map[string]any)
 	execContract := items["exec"].(map[string]any)
 	request := execContract["request"].(map[string]any)
@@ -237,6 +243,9 @@ func TestAPIHelp(t *testing.T) {
 	if !strings.Contains(body, "/_api/v1/actions/exec") {
 		t.Fatalf("missing actions in help body: %q", body)
 	}
+	if !strings.Contains(body, "/_api/v1/stats") {
+		t.Fatalf("missing stats in help body: %q", body)
+	}
 	if !strings.Contains(body, "/_api/v1/search/{path...}?q=QUERY") {
 		t.Fatalf("missing search in help body: %q", body)
 	}
@@ -299,6 +308,17 @@ func TestAPIStats(t *testing.T) {
 	}
 	if _, ok := m["latest_commit_at"]; !ok {
 		t.Fatal("expected latest_commit_at in stats")
+	}
+	latestCommit := m["latest_commit"].(map[string]any)
+	if latestCommit["present"] != true {
+		t.Fatalf("expected latest_commit.present=true, got %v", latestCommit["present"])
+	}
+	if latestCommit["path"] != "/mem/test.md" {
+		t.Fatalf("unexpected latest_commit.path: %v", latestCommit["path"])
+	}
+	latestAction := m["latest_action"].(map[string]any)
+	if latestAction["present"] != false {
+		t.Fatalf("expected latest_action.present=false without actions, got %v", latestAction["present"])
 	}
 }
 
@@ -581,6 +601,35 @@ func TestAPIDiff(t *testing.T) {
 	}
 }
 
+func TestAPIDiffRejectsHiddenCommit(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/shared.md", "base\n")
+	doReqWithHeaders(t, h, "PUT", "/_api/v1/files/mem/shared.md", "agent-a\n", map[string]string{
+		workspaceHeader: "agent-a",
+	})
+
+	w := doReqWithHeaders(t, h, "GET", "/_api/v1/history/mem/shared.md", "", map[string]string{
+		workspaceHeader: "agent-a",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("history status %d: %s", w.Code, w.Body.String())
+	}
+	history := decodeJSON(t, w)
+	commits := history["commits"].([]any)
+	if len(commits) < 1 {
+		t.Fatalf("expected at least one commit, got %d", len(commits))
+	}
+	agentCommit := commits[0].(map[string]any)["ID"].(string)
+
+	w = doReqWithHeaders(t, h, "GET", "/_api/v1/diff/mem/shared.md?from="+agentCommit+"&to=HEAD", "", map[string]string{
+		workspaceHeader: "agent-b",
+	})
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for hidden commit, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
 func TestAPIWatch(t *testing.T) {
 	h, e := newTestHandler(t)
 
@@ -816,6 +865,24 @@ func TestAPIActionExecUsesInjectedService(t *testing.T) {
 	}
 }
 
+func TestAPIActionExecReturnsResultPayloadOnFailure(t *testing.T) {
+	h, _ := newTestHandler(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	body := fmt.Sprintf(`{"command":%q,"args":["-test.run=TestAPIExecHelperProcess","--"],"env":{"SLATE_API_TEST_HELPER":"1","SLATE_API_TEST_HELPER_MODE":"exit","SLATE_API_TEST_HELPER_CODE":"7"}}`, exe)
+	w := doReq(t, h, "POST", "/_api/v1/actions/exec", body)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 with exec result payload, got %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["exit_code"].(float64) != 7 {
+		t.Fatalf("expected exit_code 7, got %v", m["exit_code"])
+	}
+}
+
 func TestAPIActionHTTPDisabledByDefault(t *testing.T) {
 	h, _ := newTestHandler(t)
 
@@ -846,6 +913,40 @@ func TestAPIActionHTTPEnabled(t *testing.T) {
 	}
 	if m["body"] != "ok from test server" {
 		t.Fatalf("unexpected body: %v", m["body"])
+	}
+}
+
+func TestAPIActionLogsSanitizeHTTPQueryStrings(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.AllowHTTPActions = true
+	h, _ := newTestHandlerWithConfig(t, cfg)
+
+	rawURL := server.URL + "/download?token=secret&sig=abc"
+	body := fmt.Sprintf(`{"method":"GET","url":%q}`, rawURL)
+	w := doReq(t, h, "POST", "/_api/v1/actions/http", body)
+	if w.Code != http.StatusOK {
+		t.Fatalf("http action status %d: %s", w.Code, w.Body.String())
+	}
+
+	w = doReq(t, h, "GET", "/_api/v1/actions/logs", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("actions/logs status %d: %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "token=") || strings.Contains(w.Body.String(), "sig=") {
+		t.Fatalf("expected sanitized action logs, got: %s", w.Body.String())
+	}
+
+	w = doReq(t, h, "GET", "/_api/v1/audit", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("audit status %d: %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "token=") || strings.Contains(w.Body.String(), "sig=") {
+		t.Fatalf("expected sanitized audit output, got: %s", w.Body.String())
 	}
 }
 
@@ -973,5 +1074,23 @@ func TestAPILimitIsCapped(t *testing.T) {
 	commits := m["commits"].([]any)
 	if len(commits) != 10 {
 		t.Fatalf("expected 10 commits, got %d", len(commits))
+	}
+}
+
+func TestAPIExecHelperProcess(t *testing.T) {
+	if os.Getenv("SLATE_API_TEST_HELPER") != "1" {
+		return
+	}
+
+	switch os.Getenv("SLATE_API_TEST_HELPER_MODE") {
+	case "exit":
+		code := 1
+		if _, err := fmt.Sscanf(os.Getenv("SLATE_API_TEST_HELPER_CODE"), "%d", &code); err != nil {
+			code = 1
+		}
+		fmt.Fprintln(os.Stderr, "api helper exit")
+		os.Exit(code)
+	default:
+		os.Exit(0)
 	}
 }

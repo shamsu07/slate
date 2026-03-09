@@ -62,7 +62,7 @@ func (v *VFS) Snapshot(path string) (FileSnapshot, error) {
 		return FileSnapshot{}, err
 	}
 
-	revision, err := v.engine.RevisionAt(path, commit.ID)
+	revision, err := v.engine.RevisionAt(v.sessionID, path, commit.ID)
 	if err != nil {
 		return FileSnapshot{}, err
 	}
@@ -86,7 +86,7 @@ func (v *VFS) WaitForChange(ctx context.Context, path, sinceCommit string, timeo
 		return FileSnapshot{}, false, err
 	}
 	if commitID := strings.TrimSpace(sinceCommit); commitID != "" {
-		revision, err := v.engine.RevisionAt(path, state.CommitID(commitID))
+		revision, err := v.engine.RevisionAt(v.sessionID, path, state.CommitID(commitID))
 		if err != nil {
 			return FileSnapshot{}, false, fmt.Errorf("%w: unknown since_commit %q", state.ErrPathInvalid, commitID)
 		}
@@ -180,7 +180,7 @@ func (v *VFS) resolveRevision(path, ref string) (ResolvedRevision, error) {
 	if err != nil {
 		return ResolvedRevision{}, err
 	}
-	revision, err := v.engine.RevisionAt(path, commitID)
+	revision, err := v.engine.RevisionAt(v.sessionID, path, commitID)
 	if err != nil {
 		return ResolvedRevision{}, err
 	}

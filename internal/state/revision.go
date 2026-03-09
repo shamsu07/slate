@@ -36,7 +36,11 @@ func (e *Engine) LatestCommitForPath(sessionID, path string) (Commit, error) {
 	return commit, err
 }
 
-func (e *Engine) RevisionAt(path string, commitID CommitID) (Revision, error) {
+func (e *Engine) RevisionAt(sessionID, path string, commitID CommitID) (Revision, error) {
+	sessionID, err := normalizeAndValidateWorkspaceID(sessionID)
+	if err != nil {
+		return Revision{}, err
+	}
 	if err := e.beginRead(); err != nil {
 		return Revision{}, err
 	}
@@ -44,13 +48,13 @@ func (e *Engine) RevisionAt(path string, commitID CommitID) (Revision, error) {
 
 	var revision Revision
 	var parentID string
-	err := e.reader.QueryRow(`
+	err = e.reader.QueryRow(`
 		SELECT c.id, COALESCE(c.parent_id, ''), c.session_id, c.path, c.op, c.timestamp,
 		       fe.content, fe.size
 		FROM file_entries fe
 		JOIN commits c ON fe.commit_id = c.id
-		WHERE fe.commit_id = ? AND fe.path = ?`,
-		commitID, path,
+		WHERE fe.commit_id = ? AND fe.path = ? AND c.session_id IN (?, 'base')`,
+		commitID, path, sessionID,
 	).Scan(
 		&revision.Commit.ID,
 		&parentID,

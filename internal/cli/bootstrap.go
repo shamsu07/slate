@@ -49,6 +49,7 @@ var bootstrapSubagentCmd = &cobra.Command{
 		body.WriteString("You are working in a project that uses Slate for shared state.\n\n")
 		body.WriteString("Start here:\n")
 		fmt.Fprintf(&body, "- %s status --json\n", slateCmd)
+		body.WriteString("- if status shows direct_cli_available=true, you can keep using slate ls/read/write /mem/... even when running=false and reachable=false\n")
 		fmt.Fprintf(&body, "- %s ls /mem\n", slateCmd)
 		if usesBareSlateInvocation() {
 			body.WriteString("- if `slate` is not on PATH, replace it below with the executable you used to start the daemon, for example `./bin/slate`\n")

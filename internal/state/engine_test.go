@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -352,6 +353,102 @@ func TestRecordActionAndAudit(t *testing.T) {
 	if stats.ActionCount != 1 {
 		t.Fatalf("expected action count 1, got %d", stats.ActionCount)
 	}
+	if !stats.LatestCommit.Present {
+		t.Fatal("expected latest commit metadata")
+	}
+	if stats.LatestCommit.Path != "/mem/audit.md" || stats.LatestCommit.Op != "write" {
+		t.Fatalf("unexpected latest commit metadata: %+v", stats.LatestCommit)
+	}
+	if !stats.LatestAction.Present {
+		t.Fatal("expected latest action metadata")
+	}
+	if stats.LatestAction.ActionType != "read" || stats.LatestAction.Target != "/mem/audit.md" {
+		t.Fatalf("unexpected latest action metadata: %+v", stats.LatestAction)
+	}
+}
+
+func TestRecordActionSanitizesHTTPAuditURLs(t *testing.T) {
+	e := newTestEngine(t)
+
+	rawURL := "https://example.com/download?token=secret&sig=abc#frag"
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if err := e.RecordAction(ActionLog{
+		SessionID:  "base",
+		ActionType: "http",
+		Target:     rawURL,
+		Status:     "error",
+		InputJSON:  `{"method":"GET","url":"` + rawURL + `"}`,
+		ErrorText:  `Get "` + rawURL + `": context deadline exceeded`,
+		StartedAt:  now,
+		FinishedAt: now,
+	}); err != nil {
+		t.Fatalf("record action: %v", err)
+	}
+
+	logs, err := e.ListActionLogs("base", 10)
+	if err != nil {
+		t.Fatalf("list action logs: %v", err)
+	}
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 action log, got %d", len(logs))
+	}
+	if strings.Contains(logs[0].Target, "token=") {
+		t.Fatalf("expected sanitized target, got %q", logs[0].Target)
+	}
+	if strings.Contains(logs[0].InputJSON, "token=") {
+		t.Fatalf("expected sanitized input json, got %q", logs[0].InputJSON)
+	}
+	if strings.Contains(logs[0].ErrorText, "token=") {
+		t.Fatalf("expected sanitized error text, got %q", logs[0].ErrorText)
+	}
+
+	stats, err := e.GetStats("base")
+	if err != nil {
+		t.Fatalf("stats: %v", err)
+	}
+	if strings.Contains(stats.LatestAction.Target, "token=") {
+		t.Fatalf("expected sanitized latest action target, got %q", stats.LatestAction.Target)
+	}
+}
+
+func TestListActionLogsSanitizesLegacyHTTPRows(t *testing.T) {
+	e := newTestEngine(t)
+
+	if err := ensureSession(e.writer, "base"); err != nil {
+		t.Fatalf("ensure session: %v", err)
+	}
+	rawURL := "https://example.com/download?token=secret&sig=abc"
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := e.writer.Exec(`
+		INSERT INTO action_logs (
+			session_id, action_type, target, status,
+			input_json, output_json, error_text,
+			started_at, finished_at, duration_ms
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"base",
+		"http",
+		rawURL,
+		"ok",
+		`{"method":"GET","url":"`+rawURL+`"}`,
+		"",
+		`Get "`+rawURL+`": context deadline exceeded`,
+		now,
+		now,
+		0,
+	); err != nil {
+		t.Fatalf("insert raw action log: %v", err)
+	}
+
+	logs, err := e.ListActionLogs("base", 10)
+	if err != nil {
+		t.Fatalf("list action logs: %v", err)
+	}
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 action log, got %d", len(logs))
+	}
+	if strings.Contains(logs[0].Target, "token=") || strings.Contains(logs[0].InputJSON, "token=") || strings.Contains(logs[0].ErrorText, "token=") {
+		t.Fatalf("expected sanitized legacy log, got %+v", logs[0])
+	}
 }
 
 func TestRecordActionConcurrentWithWrite(t *testing.T) {
@@ -390,6 +487,58 @@ func TestRecordActionConcurrentWithWrite(t *testing.T) {
 		if err != nil {
 			t.Fatalf("concurrent write/action failed: %v", err)
 		}
+	}
+}
+
+func TestWriteWaitsForBusyDatabaseAcrossEngines(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "slate.db")
+
+	holder, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open holder: %v", err)
+	}
+	defer holder.Close()
+
+	peer, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open peer: %v", err)
+	}
+	defer peer.Close()
+
+	tx, err := holder.writer.Begin()
+	if err != nil {
+		t.Fatalf("begin holder tx: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO sessions (id) VALUES (?)`, "lock-holder"); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("lock holder write: %v", err)
+	}
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, err := peer.Write("base", "/mem/parallel.md", []byte("hello"))
+		done <- err
+	}()
+
+	time.Sleep(150 * time.Millisecond)
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit holder tx: %v", err)
+	}
+
+	if err := <-done; err != nil {
+		t.Fatalf("peer write failed while waiting for lock: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 150*time.Millisecond {
+		t.Fatalf("expected peer write to wait for lock release, elapsed=%s", elapsed)
+	}
+
+	data, err := holder.Read("base", "/mem/parallel.md")
+	if err != nil {
+		t.Fatalf("read parallel write: %v", err)
+	}
+	if string(data) != "hello" {
+		t.Fatalf("unexpected parallel write content: %q", data)
 	}
 }
 

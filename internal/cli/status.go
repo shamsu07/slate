@@ -12,12 +12,14 @@ import (
 var statusJSON bool
 
 type statusOutput struct {
-	Running       bool   `json:"running"`
-	Reachable     bool   `json:"reachable"`
-	PID           int    `json:"pid,omitempty"`
-	URL           string `json:"url,omitempty"`
-	Version       string `json:"version"`
-	MountRequired bool   `json:"mount_required"`
+	Running            bool   `json:"running"`
+	Reachable          bool   `json:"reachable"`
+	DirectCLIAvailable bool   `json:"direct_cli_available"`
+	DirectCLINote      string `json:"direct_cli_note,omitempty"`
+	PID                int    `json:"pid,omitempty"`
+	URL                string `json:"url,omitempty"`
+	Version            string `json:"version"`
+	MountRequired      bool   `json:"mount_required"`
 
 	MountPoint  string `json:"mount_point,omitempty"`
 	MountStatus string `json:"mount_status,omitempty"`
@@ -46,7 +48,9 @@ Show whether the daemon process exists, whether status.json is present, and whet
 the local HTTP API is reachable.
 
 Direct CLI file commands use /mem/... paths without the daemon. Start the daemon only
-when you need the HTTP API or the optional WebDAV mount.
+when you need the HTTP API or the optional WebDAV mount. In --json output,
+direct_cli_available=true means mountless CLI file access is still usable even if
+running=false and reachable=false.
 `),
 	Example: strings.Join([]string{
 		"  slate status --json",
@@ -84,7 +88,11 @@ func printStatus(cmd *cobra.Command, out statusOutput) error {
 	if !out.Running {
 		fmt.Fprintln(cmd.OutOrStdout(), "Slate daemon is not running")
 		fmt.Fprintf(cmd.OutOrStdout(), "  Data:      %s\n", out.SlateDir)
-		fmt.Fprintln(cmd.OutOrStdout(), "  Direct:    CLI file commands still work and auto-initialize local storage")
+		if out.DirectCLIAvailable {
+			fmt.Fprintln(cmd.OutOrStdout(), "  Direct:    CLI file commands still work and auto-initialize local storage")
+		} else {
+			fmt.Fprintf(cmd.OutOrStdout(), "  Direct:    unavailable (%s)\n", out.DirectCLINote)
+		}
 		return nil
 	}
 
@@ -117,8 +125,18 @@ func printStatus(cmd *cobra.Command, out statusOutput) error {
 			fmt.Fprintf(cmd.OutOrStdout(), "  API:       reachable (%s)\n", out.HealthState)
 		} else if out.HealthError != "" {
 			fmt.Fprintf(cmd.OutOrStdout(), "  API:       unreachable (%s)\n", out.HealthError)
+			if out.DirectCLIAvailable {
+				fmt.Fprintln(cmd.OutOrStdout(), "  Direct:    CLI file commands still work with /mem/... paths")
+			} else {
+				fmt.Fprintf(cmd.OutOrStdout(), "  Direct:    unavailable (%s)\n", out.DirectCLINote)
+			}
 		} else {
 			fmt.Fprintf(cmd.OutOrStdout(), "  API:       unreachable\n")
+			if out.DirectCLIAvailable {
+				fmt.Fprintln(cmd.OutOrStdout(), "  Direct:    CLI file commands still work with /mem/... paths")
+			} else {
+				fmt.Fprintf(cmd.OutOrStdout(), "  Direct:    unavailable (%s)\n", out.DirectCLINote)
+			}
 		}
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "  Data:      %s\n", out.SlateDir)

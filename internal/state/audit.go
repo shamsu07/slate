@@ -1,6 +1,11 @@
 package state
 
-import "sort"
+import (
+	"encoding/json"
+	"net/url"
+	"sort"
+	"strings"
+)
 
 type ActionLog struct {
 	ID         int64  `json:"id"`
@@ -39,27 +44,30 @@ func (e *Engine) RecordAction(log ActionLog) error {
 	defer e.endWrite()
 
 	log.SessionID = workspaceID
-	if err := ensureSession(e.writer, log.SessionID); err != nil {
+	log = sanitizeActionLog(log)
+	return e.retryWrite(func() error {
+		if err := ensureSession(e.writer, log.SessionID); err != nil {
+			return err
+		}
+		_, err = e.writer.Exec(`
+			INSERT INTO action_logs (
+				session_id, action_type, target, status,
+				input_json, output_json, error_text,
+				started_at, finished_at, duration_ms
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			log.SessionID,
+			log.ActionType,
+			log.Target,
+			log.Status,
+			log.InputJSON,
+			log.OutputJSON,
+			log.ErrorText,
+			log.StartedAt,
+			log.FinishedAt,
+			log.DurationMS,
+		)
 		return err
-	}
-	_, err = e.writer.Exec(`
-		INSERT INTO action_logs (
-			session_id, action_type, target, status,
-			input_json, output_json, error_text,
-			started_at, finished_at, duration_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		log.SessionID,
-		log.ActionType,
-		log.Target,
-		log.Status,
-		log.InputJSON,
-		log.OutputJSON,
-		log.ErrorText,
-		log.StartedAt,
-		log.FinishedAt,
-		log.DurationMS,
-	)
-	return err
+	})
 }
 
 func (e *Engine) ListActionLogs(sessionID string, limit int) ([]ActionLog, error) {
@@ -103,6 +111,7 @@ func (e *Engine) ListActionLogs(sessionID string, limit int) ([]ActionLog, error
 		); err != nil {
 			return nil, err
 		}
+		log = sanitizeActionLog(log)
 		logs = append(logs, log)
 	}
 	return logs, rows.Err()
@@ -153,6 +162,52 @@ func (e *Engine) ListAudit(sessionID string, limit int) ([]AuditEvent, error) {
 		events = events[:limit]
 	}
 	return events, nil
+}
+
+func sanitizeActionLog(log ActionLog) ActionLog {
+	if log.ActionType != "http" {
+		return log
+	}
+	rawTarget := log.Target
+	sanitizedTarget := sanitizeAuditURL(rawTarget)
+	log.Target = sanitizedTarget
+	if rawTarget != "" && rawTarget != sanitizedTarget {
+		log.ErrorText = strings.ReplaceAll(log.ErrorText, rawTarget, sanitizedTarget)
+		log.InputJSON = strings.ReplaceAll(log.InputJSON, rawTarget, sanitizedTarget)
+	}
+	log.InputJSON = sanitizeHTTPInputJSON(log.InputJSON)
+	return log
+}
+
+func sanitizeHTTPInputJSON(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return raw
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		return raw
+	}
+	if value, ok := payload["url"].(string); ok {
+		payload["url"] = sanitizeAuditURL(value)
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return raw
+	}
+	return string(data)
+}
+
+func sanitizeAuditURL(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return raw
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return parsed.String()
 }
 
 func (e *Engine) recentCommits(sessionID string, limit int) ([]Commit, error) {

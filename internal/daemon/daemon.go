@@ -43,6 +43,11 @@ type StatusInfo struct {
 
 const baseSessionID = "base"
 
+var (
+	mountWebDAV   = mount.Mount
+	unmountWebDAV = mount.Unmount
+)
+
 func Run(opts Options) error {
 	logger := slog.Default()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -136,6 +141,7 @@ func run(ctx context.Context, opts Options) error {
 	logger.Info("daemon starting", "slate_dir", cfg.SlateDir, "mount_enabled", cfg.MountEnabled, "mount_point", cfg.MountPoint, "port", port)
 	fmt.Println("Slate daemon starting")
 	var statusInfo StatusInfo
+	var mountedByDaemon bool
 	select {
 	case err = <-serveErrCh:
 		return err
@@ -151,18 +157,33 @@ func run(ctx context.Context, opts Options) error {
 		logger.Info("daemon ready", "url", url, "mount_enabled", cfg.MountEnabled, "mount_point", cfg.MountPoint)
 		fmt.Printf("API ready at %s\n", url)
 		if cfg.MountEnabled {
-			statusInfo.MountPoint = cfg.MountPoint
-			statusInfo.MountStatus = "mounted"
-			fmt.Printf("Workspace mount point: %s\n", cfg.MountPoint)
-			if mountErr := mount.Mount(url, cfg.MountPoint); mountErr != nil {
+			fmt.Printf("Configured workspace mount point: %s\n", cfg.MountPoint)
+			mountResult, mountErr := mountWebDAV(url, cfg.MountPoint)
+			if mountErr != nil {
 				statusInfo.MountStatus = "failed"
 				statusInfo.MountError = mountErr.Error()
 				logger.Warn("workspace mount failed", "mount_point", cfg.MountPoint, "url", url, "error", mountErr)
 				fmt.Printf("Mount status: failed (%v)\n", mountErr)
 				fmt.Println("Slate is still usable through the local API and direct CLI file commands.")
 			} else {
-				logger.Info("workspace mounted", "mount_point", cfg.MountPoint, "url", url)
-				fmt.Println("Mount status: mounted")
+				statusInfo.MountStatus = mountResult.Status
+				statusInfo.MountPoint = mountResult.MountPoint
+				mountedByDaemon = mountResult.CanUnmount && mountResult.Status == mount.StatusMounted
+				switch mountResult.Status {
+				case mount.StatusMounted:
+					logger.Info("workspace mounted", "mount_point", mountResult.MountPoint, "url", url)
+					fmt.Printf("Mount status: mounted at %s\n", mountResult.MountPoint)
+				case mount.StatusExternal:
+					logger.Info("workspace mount delegated to OS", "configured_mount_point", cfg.MountPoint, "url", url)
+					fmt.Println("Mount status: external")
+					if mountResult.Message != "" {
+						fmt.Println(mountResult.Message)
+					}
+					fmt.Println("Slate is still usable through the local API and direct CLI file commands.")
+				default:
+					logger.Info("workspace mount completed with custom status", "status", mountResult.Status, "mount_point", mountResult.MountPoint, "url", url)
+					fmt.Printf("Mount status: %s\n", mountResult.Status)
+				}
 			}
 		} else {
 			statusInfo.MountStatus = "disabled"
@@ -178,8 +199,8 @@ func run(ctx context.Context, opts Options) error {
 	}
 
 	err = <-serveErrCh
-	if cfg.MountEnabled && statusInfo.URL != "" && statusInfo.MountStatus == "mounted" {
-		if unmountErr := mount.Unmount(statusInfo.URL, cfg.MountPoint); err == nil && unmountErr != nil {
+	if cfg.MountEnabled && statusInfo.URL != "" && mountedByDaemon {
+		if unmountErr := unmountWebDAV(statusInfo.URL, statusInfo.MountPoint); err == nil && unmountErr != nil {
 			err = unmountErr
 		}
 	}

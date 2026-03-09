@@ -91,6 +91,20 @@ class RateLimiterTests(unittest.TestCase):
         self.assertAlmostEqual(clock.current, 2.0)
         self.assertFalse(limiter.try_acquire())
 
+    def test_acquire_waits_only_for_missing_tokens_in_partial_custom_burst_request(self) -> None:
+        clock = FakeClock()
+        limiter = RateLimiter(2, capacity=4, time_func=clock.now, sleep_func=clock.sleep)
+
+        for _ in range(4):
+            limiter.acquire()
+
+        clock.advance(1.5)
+        limiter.acquire(4)
+
+        self.assertEqual(clock.sleep_calls, [0.5])
+        self.assertAlmostEqual(clock.current, 2.0)
+        self.assertFalse(limiter.try_acquire())
+
     def test_invalid_requests_raise_errors(self) -> None:
         clock = FakeClock()
         limiter = RateLimiter(2, time_func=clock.now, sleep_func=clock.sleep)

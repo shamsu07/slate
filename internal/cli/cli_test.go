@@ -258,6 +258,12 @@ func TestStatusJSONNotRunning(t *testing.T) {
 	if payload["reachable"] != false {
 		t.Fatalf("expected reachable=false, got: %v", payload["reachable"])
 	}
+	if payload["direct_cli_available"] != true {
+		t.Fatalf("expected direct_cli_available=true, got: %v", payload["direct_cli_available"])
+	}
+	if !strings.Contains(payload["direct_cli_note"].(string), "/mem/...") {
+		t.Fatalf("expected direct_cli_note with /mem guidance, got: %v", payload["direct_cli_note"])
+	}
 	if payload["mount_required"] != false {
 		t.Fatalf("expected mount_required=false, got: %v", payload["mount_required"])
 	}
@@ -300,6 +306,26 @@ func TestStatusJSONReachable(t *testing.T) {
 	}
 	if payload["mount_required"] != false {
 		t.Fatalf("expected mount_required=false, got: %v", payload["mount_required"])
+	}
+}
+
+func TestStatusJSONDirectCLIUnavailableWhenDatabaseIsBroken(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "slate.db"), []byte("not a sqlite database"), 0600); err != nil {
+		t.Fatalf("write broken db: %v", err)
+	}
+
+	out := executeCmd(t, "status", "--slate-dir", dir, "--json")
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("decode status json: %v", err)
+	}
+	if payload["direct_cli_available"] != false {
+		t.Fatalf("expected direct_cli_available=false, got: %v", payload["direct_cli_available"])
+	}
+	note, _ := payload["direct_cli_note"].(string)
+	if !strings.Contains(note, "opening database") {
+		t.Fatalf("expected failure reason in direct_cli_note, got: %q", note)
 	}
 }
 
@@ -410,6 +436,9 @@ func TestDoctorNotRunning(t *testing.T) {
 	if !strings.Contains(out, "WARN daemon") || !strings.Contains(out, "not running") {
 		t.Fatalf("expected daemon warning, got: %s", out)
 	}
+	if !strings.Contains(out, "OK   direct") || !strings.Contains(out, "/mem/...") {
+		t.Fatalf("expected direct CLI check, got: %s", out)
+	}
 	if !strings.Contains(out, slateCommand(dir, "")+" ls /mem") {
 		t.Fatalf("expected direct CLI auto-init hint, got: %s", out)
 	}
@@ -486,12 +515,58 @@ func TestDoctorOptionalMountFailure(t *testing.T) {
 	}
 }
 
+func TestDoctorDirectCLIUnavailable(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "slate.db"), []byte("not a sqlite database"), 0600); err != nil {
+		t.Fatalf("write broken db: %v", err)
+	}
+
+	out := executeCmd(t, "doctor", "--slate-dir", dir)
+	if !strings.Contains(out, "FAIL direct") {
+		t.Fatalf("expected direct CLI failure, got: %s", out)
+	}
+	if !strings.Contains(out, "opening database") {
+		t.Fatalf("expected direct CLI failure detail, got: %s", out)
+	}
+}
+
+func TestDoctorExternalMountDoesNotClaimConfiguredPath(t *testing.T) {
+	dir := t.TempDir()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_api/v1/health" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer server.Close()
+
+	if err := os.WriteFile(filepath.Join(dir, "slate.pid"), []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+		t.Fatalf("write pid: %v", err)
+	}
+	statusJSON := `{"pid":` + strconv.Itoa(os.Getpid()) + `,"url":"` + server.URL + `","mount_status":"external","mount_required":false}`
+	if err := os.WriteFile(filepath.Join(dir, "status.json"), []byte(statusJSON), 0600); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+
+	out := executeCmd(t, "doctor", "--slate-dir", dir)
+	if !strings.Contains(out, "INFO mount") || !strings.Contains(out, "did not verify a local mount path") {
+		t.Fatalf("expected external mount info, got: %s", out)
+	}
+	if strings.Contains(out, "mounted at") {
+		t.Fatalf("did not expect doctor to claim a mount point, got: %s", out)
+	}
+}
+
 func TestBootstrapSubagent(t *testing.T) {
 	dir := t.TempDir()
 	out := executeCmd(t, "bootstrap", "subagent", "--slate-dir", dir, "--progress", "/mem/session/workers/a.md", "--context", "/mem/session/plan.md", "--context", "/mem/session/notes.md")
 
 	if !strings.Contains(out, slateCommand(dir, "")+" status --json") {
 		t.Fatalf("expected status command in output, got: %s", out)
+	}
+	if !strings.Contains(out, "direct_cli_available=true") {
+		t.Fatalf("expected direct cli guidance in output, got: %s", out)
 	}
 	if !strings.Contains(out, "/mem/session/workers/a.md") {
 		t.Fatalf("expected progress path in output, got: %s", out)

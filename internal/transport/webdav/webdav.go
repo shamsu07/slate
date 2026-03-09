@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -128,8 +129,23 @@ type webdavFS struct {
 }
 
 func (wfs *webdavFS) Mkdir(ctx context.Context, name string, perm os.FileMode) error {
-	// Virtual directories — always succeed for known providers
-	return nil
+	name = normPath(name)
+	if name == "/" || wfs.vfs.IsDir(name) {
+		return nil
+	}
+	if _, err := wfs.vfs.Stat(name); err == nil {
+		return os.ErrExist
+	} else if !errors.Is(err, state.ErrNotFound) {
+		return err
+	}
+	if err := wfs.vfs.ValidateWorkspacePath(name); err != nil {
+		return err
+	}
+	parent := normPath(path.Dir(name))
+	if parent != "/" && !wfs.vfs.IsDir(parent) {
+		return os.ErrNotExist
+	}
+	return webdav.ErrNotImplemented
 }
 
 func (wfs *webdavFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
@@ -188,7 +204,7 @@ func (wfs *webdavFS) OpenFile(ctx context.Context, name string, flag int, perm o
 
 func (wfs *webdavFS) RemoveAll(ctx context.Context, name string) error {
 	name = normPath(name)
-	return wfs.vfs.Delete(name)
+	return wfs.vfs.DeleteAll(name)
 }
 
 func (wfs *webdavFS) Rename(ctx context.Context, oldName, newName string) error {

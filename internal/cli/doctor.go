@@ -63,6 +63,7 @@ func renderDoctorReport(cfg config.Config, out statusOutput) string {
 func doctorChecks(out statusOutput) []doctorCheck {
 	checks := []doctorCheck{
 		doctorCLICommandCheck(),
+		doctorDirectCLICommandCheck(out),
 		doctorDaemonCheck(out),
 		doctorReadinessCheck(out),
 		doctorAPICheck(out),
@@ -91,6 +92,21 @@ func doctorCLICommandCheck() doctorCheck {
 		level:  "WARN",
 		label:  "cli",
 		detail: "slate is not on PATH; use ./bin/slate directly or install it",
+	}
+}
+
+func doctorDirectCLICommandCheck(out statusOutput) doctorCheck {
+	if out.DirectCLIAvailable {
+		return doctorCheck{
+			level:  "OK",
+			label:  "direct",
+			detail: emptyIfBlank(out.DirectCLINote, "CLI file commands work with /mem/... paths even when the daemon is stopped"),
+		}
+	}
+	return doctorCheck{
+		level:  "FAIL",
+		label:  "direct",
+		detail: emptyIfBlank(out.DirectCLINote, "direct CLI access is unavailable"),
 	}
 }
 
@@ -157,10 +173,14 @@ func doctorAPICheck(out statusOutput) doctorCheck {
 			detail: "daemon is running but API reachability is unknown",
 		}
 	default:
+		detail := "start the daemon to enable HTTP API and optional WebDAV access"
+		if out.DirectCLIAvailable {
+			detail += "; direct CLI file commands work without it"
+		}
 		return doctorCheck{
 			level:  "INFO",
 			label:  "api",
-			detail: "start the daemon to enable HTTP API and optional WebDAV access; direct CLI file commands work without it",
+			detail: detail,
 		}
 	}
 }
@@ -178,6 +198,12 @@ func doctorMountCheck(out statusOutput) doctorCheck {
 			level:  "INFO",
 			label:  "mount",
 			detail: "disabled by runtime configuration",
+		}
+	case "external":
+		return doctorCheck{
+			level:  "INFO",
+			label:  "mount",
+			detail: "OS-managed WebDAV mount flow started, but Slate did not verify a local mount path",
 		}
 	case "failed":
 		if out.MountRequired {
@@ -238,6 +264,13 @@ func doctorStorageCheck(out statusOutput) doctorCheck {
 			detail: "database exists but config.json is missing",
 		}
 	default:
+		if !out.DirectCLIAvailable {
+			return doctorCheck{
+				level:  "WARN",
+				label:  "storage",
+				detail: "config and database are not initialized, and direct CLI bootstrap is currently unavailable",
+			}
+		}
 		return doctorCheck{
 			level:  "INFO",
 			label:  "storage",
@@ -253,26 +286,54 @@ func doctorNextSteps(cfg config.Config, out statusOutput) []string {
 	}
 	switch {
 	case !out.Running:
-		steps = append(steps, fmt.Sprintf("Direct CLI file commands auto-initialize local state: %s ls /mem", slateCommand(cfg.SlateDir, "")))
+		if out.DirectCLIAvailable {
+			steps = append(steps, fmt.Sprintf("Direct CLI file commands auto-initialize local state: %s ls /mem", slateCommand(cfg.SlateDir, "")))
+		} else {
+			steps = append(steps, fmt.Sprintf("Direct CLI access is unavailable: %s", out.DirectCLINote))
+		}
 		steps = append(steps, fmt.Sprintf("Start the daemon only if you need the HTTP API or optional WebDAV mount: %s daemon", slateCommand(cfg.SlateDir, "")))
 		if !fileExists(out.ConfigPath) || !fileExists(out.DBPath) {
 			steps = append(steps, fmt.Sprintf("If you want to bootstrap storage explicitly instead, run: %s init", slateCommand(cfg.SlateDir, "")))
 		}
-		steps = append(steps, "Use /mem/... paths with the CLI even when the daemon is stopped")
+		if out.DirectCLIAvailable {
+			steps = append(steps, "Use /mem/... paths with the CLI even when the daemon is stopped")
+		}
 	case out.Running && !out.Reachable:
 		steps = append(steps, fmt.Sprintf("The daemon process exists but the API is not responding at %s", out.HealthPath))
+		if out.DirectCLIAvailable {
+			steps = append(steps, fmt.Sprintf("Direct CLI file commands still work: %s ls /mem", slateCommand(cfg.SlateDir, "")))
+		} else {
+			steps = append(steps, fmt.Sprintf("Direct CLI access is unavailable: %s", out.DirectCLINote))
+		}
 		steps = append(steps, fmt.Sprintf("Inspect logs or restart cleanly: %s stop", slateCommand(cfg.SlateDir, "")))
 	case out.MountStatus == "disabled":
-		steps = append(steps, "Mount mode is off; use direct CLI or API access by default")
+		if out.DirectCLIAvailable {
+			steps = append(steps, "Mount mode is off; use direct CLI or API access by default")
+		} else {
+			steps = append(steps, "Mount mode is off; use API access by default until direct CLI bootstrap is fixed")
+		}
 		steps = append(steps, fmt.Sprintf("If you want a mounted workspace, restart with: %s daemon --mount", slateCommand(cfg.SlateDir, "")))
-		steps = append(steps, fmt.Sprintf("Mountless fallback works through: %s ls /mem", slateCommand(cfg.SlateDir, "")))
+		if out.DirectCLIAvailable {
+			steps = append(steps, fmt.Sprintf("Mountless fallback works through: %s ls /mem", slateCommand(cfg.SlateDir, "")))
+		}
+	case out.MountStatus == "external":
+		steps = append(steps, "The OS accepted the WebDAV mount flow, but Slate did not verify the final mount location")
+		if out.DirectCLIAvailable {
+			steps = append(steps, fmt.Sprintf("Mountless fallback still works through: %s ls /mem", slateCommand(cfg.SlateDir, "")))
+		}
 	case out.MountStatus == "failed" && !out.MountRequired:
-		steps = append(steps, "Mount failure is non-fatal; continue with direct CLI or API access")
-		steps = append(steps, fmt.Sprintf("Try: %s ls /mem", slateCommand(cfg.SlateDir, "")))
+		if out.DirectCLIAvailable {
+			steps = append(steps, "Mount failure is non-fatal; continue with direct CLI or API access")
+			steps = append(steps, fmt.Sprintf("Try: %s ls /mem", slateCommand(cfg.SlateDir, "")))
+		} else {
+			steps = append(steps, "Mount failure is non-fatal; continue with API access while direct CLI bootstrap is unavailable")
+		}
 		steps = append(steps, "If you need the mount, restart the daemon and follow the manual mount hint printed on startup")
 	default:
 		steps = append(steps, "Slate is ready; use the mounted path if you want shell-native files")
-		steps = append(steps, fmt.Sprintf("Mountless fallback always works through: %s ls /mem", slateCommand(cfg.SlateDir, "")))
+		if out.DirectCLIAvailable {
+			steps = append(steps, fmt.Sprintf("Mountless fallback always works through: %s ls /mem", slateCommand(cfg.SlateDir, "")))
+		}
 	}
 	return steps
 }

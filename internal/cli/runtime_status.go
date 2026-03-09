@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/shxms/slate/internal/daemon"
+	"github.com/shxms/slate/internal/state"
 	"github.com/shxms/slate/pkg/config"
 )
 
@@ -98,16 +99,19 @@ func loadRuntimeStatus(cfg config.Config) (statusOutput, runtimePIDInfo, daemon.
 }
 
 func baseStatusOutput(cfg config.Config) statusOutput {
+	directCLIAvailable, directCLINote := probeDirectCLIAvailability(cfg)
 	return statusOutput{
-		Version:          config.Version,
-		MountRequired:    false,
-		SlateDir:         cfg.SlateDir,
-		DBPath:           cfg.DBPath(),
-		ConfigPath:       cfg.ConfigPath(),
-		PIDPath:          cfg.PIDPath(),
-		WebDAVPort:       cfg.WebDAVPort,
-		AllowHTTPActions: cfg.AllowHTTPActions,
-		ActionPolicy:     cfg.ActionPolicy,
+		Version:            config.Version,
+		DirectCLIAvailable: directCLIAvailable,
+		DirectCLINote:      directCLINote,
+		MountRequired:      false,
+		SlateDir:           cfg.SlateDir,
+		DBPath:             cfg.DBPath(),
+		ConfigPath:         cfg.ConfigPath(),
+		PIDPath:            cfg.PIDPath(),
+		WebDAVPort:         cfg.WebDAVPort,
+		AllowHTTPActions:   cfg.AllowHTTPActions,
+		ActionPolicy:       cfg.ActionPolicy,
 	}
 }
 
@@ -226,6 +230,55 @@ func cleanupRuntimeFiles(cfg config.Config) error {
 		return err
 	}
 	return nil
+}
+
+func probeDirectCLIAvailability(cfg config.Config) (bool, string) {
+	const okNote = "CLI file commands use /mem/... paths and auto-initialize local storage without the daemon"
+
+	slateDirExisted := pathExists(cfg.SlateDir)
+	configExisted := pathExists(cfg.ConfigPath())
+	dbExisted := pathExists(cfg.DBPath())
+
+	cleanup := func() {
+		if !dbExisted {
+			_ = os.Remove(cfg.DBPath())
+			_ = os.Remove(cfg.DBPath() + "-wal")
+			_ = os.Remove(cfg.DBPath() + "-shm")
+		}
+		if !configExisted {
+			_ = os.Remove(cfg.ConfigPath())
+		}
+		if !slateDirExisted {
+			_ = os.Remove(cfg.SlateDir)
+		}
+	}
+
+	if err := os.MkdirAll(cfg.SlateDir, 0700); err != nil {
+		return false, fmt.Sprintf("direct CLI bootstrap failed: creating slate dir: %v", err)
+	}
+	if !configExisted {
+		if err := cfg.Save(); err != nil {
+			cleanup()
+			return false, fmt.Sprintf("direct CLI bootstrap failed: saving config: %v", err)
+		}
+	}
+
+	engine, err := state.Open(cfg.DBPath())
+	if err != nil {
+		cleanup()
+		return false, fmt.Sprintf("direct CLI bootstrap failed: opening database: %v", err)
+	}
+	if err := engine.Close(); err != nil {
+		cleanup()
+		return false, fmt.Sprintf("direct CLI bootstrap failed: closing database: %v", err)
+	}
+	cleanup()
+	return true, okNote
+}
+
+func pathExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func probeDaemonHealth(out *statusOutput) {

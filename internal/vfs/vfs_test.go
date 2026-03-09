@@ -311,6 +311,28 @@ func TestVFSDiff(t *testing.T) {
 	}
 }
 
+func TestVFSDiffRejectsHiddenCommit(t *testing.T) {
+	v := newTestVFS(t)
+	agentA := v.WithSession("agent-a")
+	agentB := v.WithSession("agent-b")
+
+	if err := v.Write("/mem/shared.md", []byte("base\n")); err != nil {
+		t.Fatalf("write base: %v", err)
+	}
+	if err := agentA.Write("/mem/shared.md", []byte("agent-a\n")); err != nil {
+		t.Fatalf("write agent-a: %v", err)
+	}
+
+	agentCommit, err := v.engine.LatestCommitForPath("agent-a", "/mem/shared.md")
+	if err != nil {
+		t.Fatalf("latest commit: %v", err)
+	}
+
+	if _, err := agentB.Diff("/mem/shared.md", string(agentCommit.ID), "HEAD"); !errors.Is(err, state.ErrNotFound) {
+		t.Fatalf("expected hidden commit to be rejected, got %v", err)
+	}
+}
+
 func TestVFSDiffMarksDegradedForLargeInputs(t *testing.T) {
 	v := newTestVFS(t)
 

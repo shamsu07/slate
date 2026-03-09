@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shxms/slate/internal/mount"
 	"github.com/shxms/slate/pkg/config"
 )
 
@@ -34,6 +35,11 @@ func TestDaemonLifecycleStartStopRestart(t *testing.T) {
 }
 
 func runDaemonInstance(t *testing.T, cfg config.Config) string {
+	t.Helper()
+	return runDaemonInstanceInfo(t, cfg).URL
+}
+
+func runDaemonInstanceInfo(t *testing.T, cfg config.Config) StatusInfo {
 	t.Helper()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -84,7 +90,7 @@ func runDaemonInstance(t *testing.T, cfg config.Config) string {
 		t.Fatal("daemon did not stop within timeout")
 	}
 
-	return info.URL
+	return info
 }
 
 func waitForStatusReady(t *testing.T, slateDir string, errCh <-chan error) StatusInfo {
@@ -127,4 +133,48 @@ func waitForRemoved(t *testing.T, path string) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("expected %q to be removed", path)
+}
+
+func TestDaemonMountStatusUsesReportedMountResult(t *testing.T) {
+	slateDir := t.TempDir()
+	cfg := config.Config{
+		SlateDir:     slateDir,
+		MountEnabled: true,
+		MountPoint:   filepath.Join(slateDir, "mount"),
+		WebDAVPort:   0,
+	}
+
+	origMount := mountWebDAV
+	origUnmount := unmountWebDAV
+	t.Cleanup(func() {
+		mountWebDAV = origMount
+		unmountWebDAV = origUnmount
+	})
+
+	mountWebDAV = func(url, mountPoint string) (mount.Result, error) {
+		if mountPoint != cfg.MountPoint {
+			t.Fatalf("expected configured mount point %q, got %q", cfg.MountPoint, mountPoint)
+		}
+		return mount.Result{
+			Status:  mount.StatusExternal,
+			Message: "OS-managed mount location not verified",
+		}, nil
+	}
+
+	unmountCalled := false
+	unmountWebDAV = func(url, mountPoint string) error {
+		unmountCalled = true
+		return nil
+	}
+
+	info := runDaemonInstanceInfo(t, cfg)
+	if info.MountStatus != mount.StatusExternal {
+		t.Fatalf("expected external mount status, got %q", info.MountStatus)
+	}
+	if info.MountPoint != "" {
+		t.Fatalf("expected no verified mount point, got %q", info.MountPoint)
+	}
+	if unmountCalled {
+		t.Fatal("expected external mount flow to skip daemon unmount")
+	}
 }

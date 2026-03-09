@@ -10,7 +10,13 @@ import (
 	"sync"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	sqlite3 "github.com/mattn/go-sqlite3"
+)
+
+const (
+	sqliteBusyTimeoutMS   = 5000
+	sqliteBusyRetryDelay  = 50 * time.Millisecond
+	sqliteBusyRetryMaxTry = 20
 )
 
 type Engine struct {
@@ -24,11 +30,21 @@ type Engine struct {
 func Open(dbPath string) (*Engine, error) {
 	// For :memory: databases, use a shared cache URI so reader and writer
 	// access the same in-memory database.
-	writerDSN := dbPath + "?_journal_mode=WAL&_synchronous=NORMAL&cache=shared"
-	readerDSN := dbPath + "?_journal_mode=WAL&mode=ro&cache=shared"
+	writerDSN := sqliteDSN(dbPath,
+		fmt.Sprintf("_busy_timeout=%d", sqliteBusyTimeoutMS),
+		"_journal_mode=WAL",
+		"_synchronous=NORMAL",
+		"cache=shared",
+	)
+	readerDSN := sqliteDSN(dbPath,
+		fmt.Sprintf("_busy_timeout=%d", sqliteBusyTimeoutMS),
+		"_journal_mode=WAL",
+		"mode=ro",
+		"cache=shared",
+	)
 	if dbPath == ":memory:" {
-		writerDSN = "file::memory:?cache=shared&_journal_mode=WAL&_synchronous=NORMAL"
-		readerDSN = "file::memory:?cache=shared&mode=ro"
+		writerDSN = fmt.Sprintf("file::memory:?cache=shared&_busy_timeout=%d&_journal_mode=WAL&_synchronous=NORMAL", sqliteBusyTimeoutMS)
+		readerDSN = fmt.Sprintf("file::memory:?cache=shared&_busy_timeout=%d&mode=ro", sqliteBusyTimeoutMS)
 	}
 
 	writer, err := sql.Open("sqlite3", writerDSN)
@@ -44,6 +60,7 @@ func Open(dbPath string) (*Engine, error) {
 
 	// Tune writer
 	for _, pragma := range []string{
+		fmt.Sprintf("PRAGMA busy_timeout=%d", sqliteBusyTimeoutMS),
 		"PRAGMA mmap_size=268435456",
 		"PRAGMA cache_size=-65536",
 	} {
@@ -61,6 +78,7 @@ func Open(dbPath string) (*Engine, error) {
 	reader.SetMaxOpenConns(4)
 
 	for _, pragma := range []string{
+		fmt.Sprintf("PRAGMA busy_timeout=%d", sqliteBusyTimeoutMS),
 		"PRAGMA mmap_size=268435456",
 		"PRAGMA cache_size=-65536",
 	} {
@@ -72,6 +90,14 @@ func Open(dbPath string) (*Engine, error) {
 	}
 
 	return &Engine{writer: writer, reader: reader}, nil
+}
+
+func sqliteDSN(dbPath string, params ...string) string {
+	sep := "?"
+	if strings.Contains(dbPath, "?") {
+		sep = "&"
+	}
+	return dbPath + sep + strings.Join(params, "&")
 }
 
 func (e *Engine) Close() error {
@@ -130,35 +156,32 @@ func (e *Engine) Write(sessionID, path string, data []byte) (CommitID, error) {
 	}
 	defer e.endWrite()
 
-	tx, err := e.writer.Begin()
-	if err != nil {
-		return "", err
-	}
-	defer tx.Rollback()
-	if err := ensureSession(tx, sessionID); err != nil {
-		return "", err
-	}
+	return e.withWriteTx(func(tx *sql.Tx) (CommitID, error) {
+		if err := ensureSession(tx, sessionID); err != nil {
+			return "", err
+		}
 
-	now := time.Now().UTC()
-	parentID, err := latestCommitID(tx, sessionID, path)
-	if err != nil {
-		return "", err
-	}
-	commitID := computeCommitID(parentID, path, hashContent(data), now)
+		now := time.Now().UTC()
+		parentID, err := latestCommitID(tx, sessionID, path)
+		if err != nil {
+			return "", err
+		}
+		commitID := computeCommitID(parentID, path, hashContent(data), now)
 
-	_, err = tx.Exec(`INSERT INTO commits (id, parent_id, session_id, path, op, timestamp) VALUES (?, NULLIF(?, ''), ?, ?, 'write', ?)`,
-		commitID, parentID, sessionID, path, now.Format(time.RFC3339Nano))
-	if err != nil {
-		return "", err
-	}
+		_, err = tx.Exec(`INSERT INTO commits (id, parent_id, session_id, path, op, timestamp) VALUES (?, NULLIF(?, ''), ?, ?, 'write', ?)`,
+			commitID, parentID, sessionID, path, now.Format(time.RFC3339Nano))
+		if err != nil {
+			return "", err
+		}
 
-	_, err = tx.Exec(`INSERT INTO file_entries (commit_id, session_id, path, content, size) VALUES (?, ?, ?, ?, ?)`,
-		commitID, sessionID, path, data, len(data))
-	if err != nil {
-		return "", err
-	}
+		_, err = tx.Exec(`INSERT INTO file_entries (commit_id, session_id, path, content, size) VALUES (?, ?, ?, ?, ?)`,
+			commitID, sessionID, path, data, len(data))
+		if err != nil {
+			return "", err
+		}
 
-	return commitID, tx.Commit()
+		return commitID, nil
+	})
 }
 
 func (e *Engine) Delete(sessionID, path string) (CommitID, error) {
@@ -171,36 +194,33 @@ func (e *Engine) Delete(sessionID, path string) (CommitID, error) {
 	}
 	defer e.endWrite()
 
-	tx, err := e.writer.Begin()
-	if err != nil {
-		return "", err
-	}
-	defer tx.Rollback()
-	if err := ensureSession(tx, sessionID); err != nil {
-		return "", err
-	}
+	return e.withWriteTx(func(tx *sql.Tx) (CommitID, error) {
+		if err := ensureSession(tx, sessionID); err != nil {
+			return "", err
+		}
 
-	now := time.Now().UTC()
-	parentID, err := latestCommitID(tx, sessionID, path)
-	if err != nil {
-		return "", err
-	}
-	h := sha256.Sum256(nil)
-	commitID := computeCommitID(parentID, path, h[:], now)
+		now := time.Now().UTC()
+		parentID, err := latestCommitID(tx, sessionID, path)
+		if err != nil {
+			return "", err
+		}
+		h := sha256.Sum256(nil)
+		commitID := computeCommitID(parentID, path, h[:], now)
 
-	_, err = tx.Exec(`INSERT INTO commits (id, parent_id, session_id, path, op, timestamp) VALUES (?, NULLIF(?, ''), ?, ?, 'delete', ?)`,
-		commitID, parentID, sessionID, path, now.Format(time.RFC3339Nano))
-	if err != nil {
-		return "", err
-	}
+		_, err = tx.Exec(`INSERT INTO commits (id, parent_id, session_id, path, op, timestamp) VALUES (?, NULLIF(?, ''), ?, ?, 'delete', ?)`,
+			commitID, parentID, sessionID, path, now.Format(time.RFC3339Nano))
+		if err != nil {
+			return "", err
+		}
 
-	_, err = tx.Exec(`INSERT INTO file_entries (commit_id, session_id, path, content, size) VALUES (?, ?, ?, NULL, 0)`,
-		commitID, sessionID, path)
-	if err != nil {
-		return "", err
-	}
+		_, err = tx.Exec(`INSERT INTO file_entries (commit_id, session_id, path, content, size) VALUES (?, ?, ?, NULL, 0)`,
+			commitID, sessionID, path)
+		if err != nil {
+			return "", err
+		}
 
-	return commitID, tx.Commit()
+		return commitID, nil
+	})
 }
 
 func (e *Engine) List(sessionID, dirPath string) ([]DirEntry, error) {
@@ -433,6 +453,24 @@ type Stats struct {
 	ActionCount    int
 	LatestCommitAt string
 	LatestActionAt string
+	LatestCommit   StatsCommit
+	LatestAction   StatsAction
+}
+
+type StatsCommit struct {
+	Present   bool
+	ID        CommitID
+	Path      string
+	Op        string
+	Timestamp string
+}
+
+type StatsAction struct {
+	Present    bool
+	ActionType string
+	Target     string
+	Status     string
+	FinishedAt string
 }
 
 func (e *Engine) GetStats(sessionID string) (Stats, error) {
@@ -478,6 +516,29 @@ func (e *Engine) GetStats(sessionID string) (Stats, error) {
 	if err := e.reader.QueryRow(`
 		SELECT COALESCE(MAX(finished_at), '') FROM action_logs
 		WHERE session_id IN (?, 'base')`, sessionID).Scan(&s.LatestActionAt); err != nil {
+		return Stats{}, err
+	}
+	switch err := e.reader.QueryRow(`
+		SELECT id, path, op, timestamp FROM commits
+		WHERE session_id IN (?, 'base')
+		ORDER BY timestamp DESC, id DESC
+		LIMIT 1`, sessionID).Scan(&s.LatestCommit.ID, &s.LatestCommit.Path, &s.LatestCommit.Op, &s.LatestCommit.Timestamp); {
+	case err == nil:
+		s.LatestCommit.Present = true
+	case err != sql.ErrNoRows:
+		return Stats{}, err
+	}
+	switch err := e.reader.QueryRow(`
+		SELECT action_type, target, status, finished_at FROM action_logs
+		WHERE session_id IN (?, 'base')
+		ORDER BY finished_at DESC, id DESC
+		LIMIT 1`, sessionID).Scan(&s.LatestAction.ActionType, &s.LatestAction.Target, &s.LatestAction.Status, &s.LatestAction.FinishedAt); {
+	case err == nil:
+		if s.LatestAction.ActionType == "http" {
+			s.LatestAction.Target = sanitizeAuditURL(s.LatestAction.Target)
+		}
+		s.LatestAction.Present = true
+	case err != sql.ErrNoRows:
 		return Stats{}, err
 	}
 	return s, nil
@@ -531,4 +592,66 @@ func (e *Engine) beginWrite() error {
 func (e *Engine) endWrite() {
 	e.writeMu.Unlock()
 	e.lifeMu.RUnlock()
+}
+
+func (e *Engine) withWriteTx(run func(*sql.Tx) (CommitID, error)) (CommitID, error) {
+	var lastErr error
+	for attempt := 0; attempt < sqliteBusyRetryMaxTry; attempt++ {
+		tx, err := e.writer.Begin()
+		if err != nil {
+			if retrySQLiteBusy(err, attempt) {
+				lastErr = err
+				continue
+			}
+			return "", err
+		}
+
+		commitID, err := run(tx)
+		if err == nil {
+			err = tx.Commit()
+		}
+		if err == nil {
+			return commitID, nil
+		}
+		lastErr = err
+		_ = tx.Rollback()
+		if retrySQLiteBusy(err, attempt) {
+			continue
+		}
+		return "", err
+	}
+	return "", lastErr
+}
+
+func (e *Engine) retryWrite(run func() error) error {
+	var lastErr error
+	for attempt := 0; attempt < sqliteBusyRetryMaxTry; attempt++ {
+		err := run()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if retrySQLiteBusy(err, attempt) {
+			continue
+		}
+		return err
+	}
+	return lastErr
+}
+
+func retrySQLiteBusy(err error, attempt int) bool {
+	if err == nil || attempt >= sqliteBusyRetryMaxTry-1 || !isSQLiteBusyError(err) {
+		return false
+	}
+	time.Sleep(sqliteBusyRetryDelay)
+	return true
+}
+
+func isSQLiteBusyError(err error) bool {
+	var sqliteErr sqlite3.Error
+	if errors.As(err, &sqliteErr) {
+		return sqliteErr.Code == sqlite3.ErrBusy || sqliteErr.Code == sqlite3.ErrLocked
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "database is locked") || strings.Contains(message, "database is busy")
 }

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -104,6 +105,23 @@ type ExecResult struct {
 	TimedOut   bool     `json:"timed_out,omitempty"`
 	Truncated  bool     `json:"truncated,omitempty"`
 	Error      string   `json:"error,omitempty"`
+}
+
+type ExecError struct {
+	Result ExecResult
+}
+
+func (e *ExecError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Result.Error != "" {
+		return e.Result.Error
+	}
+	if e.Result.ExitCode != 0 {
+		return fmt.Sprintf("command exited with code %d", e.Result.ExitCode)
+	}
+	return "command execution failed"
 }
 
 type HTTPRequest struct {
@@ -231,10 +249,16 @@ func (s *Service) Exec(req ExecRequest) (ExecResult, error) {
 		outputSummary["error"] = result.Error
 	}
 	logErr := s.recordAction("exec", req.Command, status, inputSummary, outputSummary, result.Error, start, finished)
-	if logErr != nil && result.Error == "" {
-		result.Error = logErr.Error()
+	if logErr != nil {
+		if result.Error == "" {
+			result.Error = logErr.Error()
+		}
+		return result, logErr
 	}
 
+	if execErr := execFailure(result); execErr != nil {
+		return result, execErr
+	}
 	return result, nil
 }
 
@@ -395,11 +419,11 @@ func validateExecRequest(req ExecRequest, policy config.ActionPolicy) error {
 	if containsControl(req.Command) {
 		return fmt.Errorf("%w: invalid command", ErrInvalid)
 	}
-	base := strings.ToLower(filepath.Base(req.Command))
-	if _, denied := deniedExecCommands[base]; denied {
-		return fmt.Errorf("%w: command %q is not allowed", ErrDenied, base)
+	identity := resolveExecCommandIdentity(req.Command)
+	if commandDenied(identity) {
+		return fmt.Errorf("%w: command %q is not allowed", ErrDenied, filepath.Base(req.Command))
 	}
-	if !commandAllowed(req.Command, policy.AllowedExecCommands) {
+	if !commandAllowed(identity, policy.AllowedExecCommands) {
 		return fmt.Errorf("%w: command %q is not in allowed_exec_commands policy", ErrDenied, req.Command)
 	}
 	for _, arg := range req.Args {
@@ -622,21 +646,93 @@ func sortedKeys(m map[string]string) []string {
 	return keys
 }
 
-func commandAllowed(command string, allowed []string) bool {
+type execCommandIdentity struct {
+	raw      string
+	resolved string
+	found    bool
+}
+
+func resolveExecCommandIdentity(command string) execCommandIdentity {
+	identity := execCommandIdentity{raw: command}
+	var path string
+	switch {
+	case isPathLikeCommand(command):
+		resolved, err := canonicalPath(command)
+		if err == nil {
+			path = resolved
+		}
+	default:
+		lookedUp, err := exec.LookPath(command)
+		if err == nil {
+			resolved, err := canonicalPath(lookedUp)
+			if err == nil {
+				path = resolved
+			} else {
+				path = lookedUp
+			}
+		}
+	}
+	if path != "" {
+		identity.resolved = path
+		identity.found = true
+	}
+	return identity
+}
+
+func commandDenied(identity execCommandIdentity) bool {
+	candidates := []string{filepath.Base(identity.raw)}
+	if identity.found {
+		candidates = append(candidates, filepath.Base(identity.resolved))
+	}
+	for _, candidate := range candidates {
+		if _, denied := deniedExecCommands[strings.ToLower(candidate)]; denied {
+			return true
+		}
+	}
+	return false
+}
+
+func commandAllowed(command execCommandIdentity, allowed []string) bool {
 	if len(allowed) == 0 {
 		return true
 	}
-	base := strings.ToLower(filepath.Base(command))
 	for _, item := range allowed {
 		item = strings.TrimSpace(item)
 		if item == "" {
 			continue
 		}
-		if strings.ToLower(item) == base || strings.EqualFold(item, command) {
+		allowedIdentity := resolveExecCommandIdentity(item)
+		if command.found && allowedIdentity.found && equalExecutablePaths(command.resolved, allowedIdentity.resolved) {
+			return true
+		}
+		if strings.EqualFold(item, command.raw) {
 			return true
 		}
 	}
 	return false
+}
+
+func execFailure(result ExecResult) error {
+	if result.TimedOut || result.ExitCode != 0 || result.Error != "" {
+		return &ExecError{Result: result}
+	}
+	return nil
+}
+
+func equalExecutablePaths(a, b string) bool {
+	a = filepath.Clean(a)
+	b = filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func isPathLikeCommand(command string) bool {
+	if filepath.IsAbs(command) || filepath.VolumeName(command) != "" {
+		return true
+	}
+	return strings.ContainsAny(command, `/\`)
 }
 
 func effectiveExecCwd(cwd string) (string, error) {

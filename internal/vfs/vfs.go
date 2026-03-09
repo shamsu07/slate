@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -269,6 +270,12 @@ func (v *VFS) Rename(oldPath, newPath string) error {
 	if _, ok := parseHistoryPath(newPath); ok {
 		return fmt.Errorf("history is read-only")
 	}
+	if oldPath == newPath {
+		return nil
+	}
+	if v.IsDir(oldPath) {
+		return v.renameDir(oldPath, newPath)
+	}
 
 	oldProv, oldRel, ok := v.resolveProvider(oldPath)
 	if !ok {
@@ -289,6 +296,70 @@ func (v *VFS) Rename(oldPath, newPath string) error {
 	}
 	if _, err := oldProv.Delete(v.sessionID, oldRel); err != nil {
 		return err
+	}
+	return nil
+}
+
+func (v *VFS) DeleteAll(path string) error {
+	path = cleanPath(path)
+	if err := validatePath(path); err != nil {
+		return err
+	}
+	if _, ok := parseHistoryPath(path); ok {
+		return fmt.Errorf("history is read-only")
+	}
+	if path == "/" {
+		return fmt.Errorf("%w: cannot remove /", state.ErrPathInvalid)
+	}
+	if !v.IsDir(path) {
+		return v.Delete(path)
+	}
+
+	entries, err := v.List(path)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		child := joinPath(path, entry.Name)
+		if entry.IsDir {
+			if err := v.DeleteAll(child); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := v.Delete(child); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (v *VFS) renameDir(oldPath, newPath string) error {
+	if isSameOrDescendantPath(newPath, oldPath) {
+		return fmt.Errorf("%w: cannot rename a directory into itself", state.ErrPathInvalid)
+	}
+	files, err := v.collectFiles(oldPath)
+	if err != nil {
+		return err
+	}
+	if len(files) == 0 {
+		return state.ErrNotFound
+	}
+
+	for _, oldFile := range files {
+		data, err := v.Read(oldFile)
+		if err != nil {
+			return err
+		}
+		newFile := replacePathPrefix(oldFile, oldPath, newPath)
+		if err := v.Write(newFile, data); err != nil {
+			return err
+		}
+	}
+	for i := len(files) - 1; i >= 0; i-- {
+		if err := v.Delete(files[i]); err != nil && !errors.Is(err, state.ErrNotFound) {
+			return err
+		}
 	}
 	return nil
 }
@@ -455,6 +526,34 @@ func (v *VFS) searchPath(path, query string, limit int, matches *[]SearchMatch) 
 	return nil
 }
 
+func (v *VFS) collectFiles(path string) ([]string, error) {
+	if !v.IsDir(path) {
+		if _, err := v.Read(path); err != nil {
+			return nil, err
+		}
+		return []string{path}, nil
+	}
+
+	entries, err := v.List(path)
+	if err != nil {
+		return nil, err
+	}
+	files := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		child := joinPath(path, entry.Name)
+		if entry.IsDir {
+			childFiles, err := v.collectFiles(child)
+			if err != nil {
+				return nil, err
+			}
+			files = append(files, childFiles...)
+			continue
+		}
+		files = append(files, child)
+	}
+	return files, nil
+}
+
 func joinPath(base, name string) string {
 	if base == "/" {
 		return "/" + name
@@ -485,6 +584,29 @@ func parseHistoryPath(fullPath string) (*historyRef, bool) {
 		path = "/" + parts[2]
 	}
 	return &historyRef{n: n, path: path}, true
+}
+
+func isSameOrDescendantPath(path, root string) bool {
+	path = cleanPath(path)
+	root = cleanPath(root)
+	if path == root {
+		return true
+	}
+	return strings.HasPrefix(path, root+"/")
+}
+
+func replacePathPrefix(path, oldPrefix, newPrefix string) string {
+	path = cleanPath(path)
+	oldPrefix = cleanPath(oldPrefix)
+	newPrefix = cleanPath(newPrefix)
+	suffix := strings.TrimPrefix(path, oldPrefix)
+	if suffix == "" {
+		return newPrefix
+	}
+	if newPrefix == "/" {
+		return suffix
+	}
+	return newPrefix + suffix
 }
 
 func cleanPath(p string) string {

@@ -3,6 +3,10 @@ package action
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -49,11 +53,17 @@ func TestStatusForPathError(t *testing.T) {
 }
 
 func TestCommandAllowed(t *testing.T) {
-	if !commandAllowed("/usr/bin/go", []string{"go"}) {
-		t.Fatal("expected basename allowlist match")
+	goPath, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatalf("look path go: %v", err)
 	}
-	if commandAllowed("python", []string{"go", "git"}) {
-		t.Fatal("expected command to be denied by allowlist")
+	if !commandAllowed(resolveExecCommandIdentity(goPath), []string{"go"}) {
+		t.Fatal("expected resolved allowlist match")
+	}
+
+	rogue := copyCurrentExecutable(t, "go"+filepath.Ext(goPath))
+	if commandAllowed(resolveExecCommandIdentity(rogue), []string{"go"}) {
+		t.Fatal("expected copied executable to be denied when only go is allowlisted")
 	}
 }
 
@@ -94,7 +104,7 @@ func TestExecRespectsActionPolicy(t *testing.T) {
 		ActionPolicy: config.ActionPolicy{
 			AllowedExecCommands: []string{"go"},
 			AllowedExecRoots:    []string{root},
-			MaxExecTimeoutMS:    100,
+			MaxExecTimeoutMS:    2000,
 		},
 	})
 
@@ -118,6 +128,76 @@ func TestExecRespectsActionPolicy(t *testing.T) {
 	}
 	if strings.TrimSpace(result.Stdout) == "" {
 		t.Fatal("expected stdout from go env GOOS")
+	}
+}
+
+func TestExecReturnsErrorForNonZeroExit(t *testing.T) {
+	root := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	svc := newTestService(t, config.Config{
+		ActionPolicy: config.ActionPolicy{
+			AllowedExecCommands: []string{exe},
+			AllowedExecRoots:    []string{root},
+			MaxExecTimeoutMS:    1000,
+		},
+	})
+
+	result, err := svc.Exec(ExecRequest{
+		Command: exe,
+		Args:    []string{"-test.run=TestExecHelperProcess", "--"},
+		Cwd:     root,
+		Env: map[string]string{
+			"SLATE_TEST_HELPER":      "1",
+			"SLATE_TEST_HELPER_MODE": "exit",
+			"SLATE_TEST_HELPER_CODE": "3",
+		},
+	})
+	var execErr *ExecError
+	if !errors.As(err, &execErr) {
+		t.Fatalf("expected ExecError, got %v", err)
+	}
+	if result.ExitCode != 3 {
+		t.Fatalf("expected exit code 3, got %d", result.ExitCode)
+	}
+	if execErr.Result.ExitCode != 3 {
+		t.Fatalf("expected error result exit code 3, got %d", execErr.Result.ExitCode)
+	}
+}
+
+func TestExecReturnsErrorOnTimeout(t *testing.T) {
+	root := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	svc := newTestService(t, config.Config{
+		ActionPolicy: config.ActionPolicy{
+			AllowedExecCommands: []string{exe},
+			AllowedExecRoots:    []string{root},
+			MaxExecTimeoutMS:    50,
+		},
+	})
+
+	result, err := svc.Exec(ExecRequest{
+		Command:   exe,
+		Args:      []string{"-test.run=TestExecHelperProcess", "--"},
+		Cwd:       root,
+		TimeoutMS: 5000,
+		Env: map[string]string{
+			"SLATE_TEST_HELPER":      "1",
+			"SLATE_TEST_HELPER_MODE": "sleep",
+			"SLATE_TEST_HELPER_MS":   "250",
+		},
+	})
+	var execErr *ExecError
+	if !errors.As(err, &execErr) {
+		t.Fatalf("expected ExecError, got %v", err)
+	}
+	if !result.TimedOut {
+		t.Fatalf("expected timeout result, got %+v", result)
 	}
 }
 
@@ -156,4 +236,50 @@ func newTestService(t *testing.T, cfg config.Config) *Service {
 	}
 	v := vfs.New(e, "base", providers)
 	return New(cfg, v, e)
+}
+
+func copyCurrentExecutable(t *testing.T, name string) string {
+	t.Helper()
+
+	src, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("read executable: %v", err)
+	}
+	dst := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(dst, data, 0755); err != nil {
+		t.Fatalf("write executable copy: %v", err)
+	}
+	return dst
+}
+
+func TestExecHelperProcess(t *testing.T) {
+	if os.Getenv("SLATE_TEST_HELPER") != "1" {
+		return
+	}
+
+	switch os.Getenv("SLATE_TEST_HELPER_MODE") {
+	case "sleep":
+		ms := 250 * time.Millisecond
+		if raw := os.Getenv("SLATE_TEST_HELPER_MS"); raw != "" {
+			if parsed, err := time.ParseDuration(raw + "ms"); err == nil {
+				ms = parsed
+			}
+		}
+		time.Sleep(ms)
+		fmt.Fprintln(os.Stdout, "slept")
+		os.Exit(0)
+	case "exit":
+		code := 1
+		if raw := os.Getenv("SLATE_TEST_HELPER_CODE"); raw != "" {
+			fmt.Sscanf(raw, "%d", &code)
+		}
+		fmt.Fprintln(os.Stderr, "helper exit")
+		os.Exit(code)
+	default:
+		os.Exit(0)
+	}
 }
