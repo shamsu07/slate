@@ -92,6 +92,8 @@ slate restore /mem/notes.md --commit COMMIT_ID
 slate subagent list --json
 slate subagent status /mem/session/subagents/worker-1.md --json
 slate subagent result /mem/session/subagents/worker-1.md
+slate http https://example.com --json
+cat payload.json | slate http --stdin -H "Content-Type: application/json" https://api.example.com/v1/items
 slate status --json
 slate doctor
 slate bootstrap subagent --task "implement retrykit core" --progress /mem/session/subagents/worker-1.md --context /mem/plan.md
@@ -102,6 +104,7 @@ slate --workspace agent-a write /mem/plan.md "isolated plan"
 `slate doctor` is the human-readable diagnosis path. It explains whether the daemon is running, whether the API is reachable, whether mount failure is optional, and what to do next.
 `slate daemon --mount` enables the optional WebDAV mount mode for that daemon run.
 `slate write` accepts either an inline content argument or piped stdin. `--stdin` is still available when you want to force stdin mode explicitly.
+`slate http` makes one outbound HTTP request directly from the CLI without requiring the daemon. Outbound HTTP is disabled by default; set `allow_http_actions` to `true` in config first. CLI HTTP requests are still logged through the normal Slate action audit path.
 `slate search` searches current workspace files without requiring the mount. `slate stat` shows whether the current workspace is shadowing a newer base revision. `slate bootstrap subagent` prints a compact CLI-first instruction block for delegated agents.
 `slate watch` blocks until one file changes. `slate diff` shows a unified diff between two revisions. `slate subagent status` parses the shared `status:` file convention without NLP. `slate subagent list` scans parsed status files across all known workspaces by default and honors `--workspace` as a filter when you set it.
 `slate subagent result` lets a coordinator in `base` read a worker result file from the owning workspace without manually switching workspaces first.
@@ -169,6 +172,9 @@ curl -X POST http://localhost:36587/_api/v1/actions/write \
 # HTTP is disabled by default and must be enabled in config
 curl -X POST http://localhost:36587/_api/v1/actions/http \
   -d '{"method":"GET","url":"https://example.com"}'
+
+# Same outbound HTTP action directly through the Slate CLI
+slate http https://example.com --json
 ```
 
 `GET /_api/v1/actions` returns the built-in action contracts, including request and response fields. For `exec`, the response can include:

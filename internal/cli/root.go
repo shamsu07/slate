@@ -18,12 +18,14 @@ var rootCmd = &cobra.Command{
 Slate provides a local, versioned workspace where agents use /mem/... paths through
 direct CLI file commands, the local HTTP API, or the optional WebDAV mount.
 
-Use the CLI first. Direct CLI file commands auto-initialize local storage on first
-use. Start the daemon only when you need the HTTP API or the optional mount.
+Use the CLI first.
+Direct CLI file commands auto-initialize local storage on first use.
+Start the daemon only when you need the HTTP API or the optional mount.
 `),
 	Example: strings.Join([]string{
 		"  slate ls /mem",
 		"  slate stat /mem/plan.md",
+		"  slate http https://example.com --json",
 		"  slate write /mem/plan.md 'next step'",
 		"  slate daemon",
 		"  slate --workspace worker-1 ls /mem",
@@ -45,6 +47,7 @@ func init() {
 	rootCmd.AddCommand(lsCmd)
 	rootCmd.AddCommand(searchCmd)
 	rootCmd.AddCommand(statCmd)
+	rootCmd.AddCommand(httpCmd)
 	rootCmd.AddCommand(readCmd)
 	rootCmd.AddCommand(writeCmd)
 	rootCmd.AddCommand(rmCmd)

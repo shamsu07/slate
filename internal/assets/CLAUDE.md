@@ -56,6 +56,9 @@ slate search "token" /mem
 # CLI diff
 slate diff /mem/plan.md --from CURRENT~1 --to CURRENT
 
+# CLI outbound HTTP action
+slate http https://example.com --json
+
 # CLI watch
 slate watch /mem/plan.md --json
 

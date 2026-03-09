@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/shxms/slate/internal/state"
+	"github.com/shxms/slate/pkg/config"
 )
 
 func executeCmd(t *testing.T, args ...string) string {
@@ -54,6 +56,12 @@ func executeCmdWithInputErr(t *testing.T, input string, args ...string) (string,
 	diffFrom = ""
 	diffTo = ""
 	diffJSON = false
+	httpMethod = http.MethodGet
+	httpHeaders = nil
+	httpBody = ""
+	httpBodyFromStdin = false
+	httpTimeoutMS = 0
+	httpJSON = false
 	watchTimeoutMS = 30000
 	watchSince = ""
 	watchJSON = false
@@ -76,6 +84,19 @@ func executeCmdWithInputErr(t *testing.T, input string, args ...string) (string,
 	rootCmd.SetArgs(args)
 	err := rootCmd.Execute()
 	return buf.String(), err
+}
+
+func enableHTTPActions(t *testing.T, dir string) {
+	t.Helper()
+
+	cfg, err := config.Load(dir)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cfg.AllowHTTPActions = true
+	if err := cfg.Save(); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
 }
 
 func TestInitCreatesDB(t *testing.T) {
@@ -198,6 +219,87 @@ func TestCLIWriteAutoReadsPipedStdinWithoutFlag(t *testing.T) {
 	readOut := executeCmd(t, "read", "--slate-dir", dir, "/mem/auto-stdin.md")
 	if readOut != "line 1\nline 2\n" {
 		t.Fatalf("unexpected read output: %q", readOut)
+	}
+}
+
+func TestCLIHTTPDisabledByDefault(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+
+	out, err := executeCmdErr(t, "http", "--slate-dir", dir, "https://example.com")
+	if err == nil {
+		t.Fatal("expected http command to fail when allow_http_actions is disabled")
+	}
+	if !strings.Contains(out, "HTTP actions are disabled") {
+		t.Fatalf("expected disabled error, got: %s", out)
+	}
+}
+
+func TestCLIHTTPJSONAndAuditLog(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	enableHTTPActions(t, dir)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatalf("read request body: %v", err)
+		}
+		_ = r.Body.Close()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"method":       r.Method,
+			"content_type": r.Header.Get("Content-Type"),
+			"body":         string(body),
+		})
+	}))
+	defer server.Close()
+
+	out := executeCmdWithInput(t, `{"hello":"world"}`,
+		"http",
+		"--slate-dir", dir,
+		"--stdin",
+		"-H", "Content-Type: application/json",
+		"--json",
+		server.URL,
+	)
+
+	var result map[string]any
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatalf("decode http json: %v", err)
+	}
+	if result["status_code"] != float64(http.StatusOK) {
+		t.Fatalf("expected status_code=200, got %v", result["status_code"])
+	}
+	if result["method"] != http.MethodPost {
+		t.Fatalf("expected auto POST, got %v", result["method"])
+	}
+	body := result["body"].(string)
+	if !strings.Contains(body, `"method":"POST"`) {
+		t.Fatalf("expected echoed POST body, got %s", body)
+	}
+	if !strings.Contains(body, `"content_type":"application/json"`) {
+		t.Fatalf("expected echoed content type, got %s", body)
+	}
+
+	engine, err := state.Open(filepath.Join(dir, "slate.db"))
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+	defer engine.Close()
+
+	logs, err := engine.ListActionLogs("base", 10)
+	if err != nil {
+		t.Fatalf("list action logs: %v", err)
+	}
+	if len(logs) == 0 {
+		t.Fatal("expected at least one action log entry")
+	}
+	if logs[0].ActionType != "http" {
+		t.Fatalf("expected latest action log to be http, got %s", logs[0].ActionType)
+	}
+	if logs[0].Target != server.URL {
+		t.Fatalf("expected logged target %q, got %q", server.URL, logs[0].Target)
 	}
 }
 
