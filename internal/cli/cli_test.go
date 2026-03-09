@@ -43,6 +43,7 @@ func executeCmdWithInputErr(t *testing.T, input string, args ...string) (string,
 	writeFromStdin = false
 	searchLimit = 50
 	searchJSON = false
+	statJSON = false
 	bootstrapProgressPath = "/mem/session/subagents/progress.md"
 	bootstrapContextPaths = nil
 	bootstrapTask = ""
@@ -59,6 +60,8 @@ func executeCmdWithInputErr(t *testing.T, input string, args ...string) (string,
 	subagentStatusJSON = false
 	subagentListJSON = false
 	subagentListRoot = "/mem/session"
+	subagentResultJSON = false
+	subagentResultFrom = ""
 	restoreCommit = ""
 	restoreHead = ""
 	cfgSlateDir = ""
@@ -583,8 +586,14 @@ func TestBootstrapSubagent(t *testing.T) {
 	if !strings.Contains(out, "slate subagent list --json") {
 		t.Fatalf("expected coordinator rediscovery hint, got: %s", out)
 	}
-	if !strings.Contains(out, "/_api/v1/actions/exec") {
-		t.Fatalf("expected exec action example, got: %s", out)
+	if !strings.Contains(out, "stat /mem/CLAUDE.md") {
+		t.Fatalf("expected stat command in output, got: %s", out)
+	}
+	if !strings.Contains(out, "subagent result /mem/session/workers/a.md") {
+		t.Fatalf("expected coordinator result helper, got: %s", out)
+	}
+	if strings.Contains(out, "/_api/v1/actions/exec") {
+		t.Fatalf("did not expect API-first exec example, got: %s", out)
 	}
 }
 
@@ -631,7 +640,7 @@ func TestBootstrapSubagentUsesLiveDaemonURL(t *testing.T) {
 	}
 
 	out := executeCmd(t, "bootstrap", "subagent", "--slate-dir", dir)
-	if !strings.Contains(out, server.URL+"/_api/v1/actions/exec") {
+	if !strings.Contains(out, server.URL+"/_api/v1") {
 		t.Fatalf("expected live daemon url in bootstrap output, got: %s", out)
 	}
 }
@@ -710,6 +719,9 @@ func TestHistoryJSONIncludesFullCommitID(t *testing.T) {
 	if len(first["ID"].(string)) < 32 {
 		t.Fatalf("expected full commit id, got %q", first["ID"])
 	}
+	if _, ok := payload["path_state"]; !ok {
+		t.Fatalf("expected path_state metadata, got %v", payload)
+	}
 }
 
 func TestCLIRestoreByHead(t *testing.T) {
@@ -736,11 +748,49 @@ func TestCLIDiff(t *testing.T) {
 	executeCmd(t, "write", "--slate-dir", dir, "/mem/diff.md", "two\nsame\n")
 
 	out := executeCmd(t, "diff", "--slate-dir", dir, "/mem/diff.md")
-	if !strings.Contains(out, "--- /mem/diff.md (HEAD~1)") {
+	if !strings.Contains(out, "--- /mem/diff.md (CURRENT~1)") {
 		t.Fatalf("expected from header, got: %s", out)
 	}
 	if !strings.Contains(out, "-one") || !strings.Contains(out, "+two") {
 		t.Fatalf("expected unified diff body, got: %s", out)
+	}
+}
+
+func TestCLIStatJSONShowsShadowingNewerBase(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/shared.md", "base-v1")
+	executeCmd(t, "write", "--slate-dir", dir, "--workspace", "worker-a", "/mem/shared.md", "worker-a")
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/shared.md", "base-v2")
+
+	out := executeCmd(t, "stat", "--slate-dir", dir, "--workspace", "worker-a", "--json", "/mem/shared.md")
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("decode stat json: %v", err)
+	}
+	pathState := payload["path_state"].(map[string]any)
+	if pathState["shadowing_newer_base"] != true {
+		t.Fatalf("expected shadowing_newer_base=true, got %v", pathState["shadowing_newer_base"])
+	}
+	effective := pathState["effective"].(map[string]any)["commit"].(map[string]any)
+	if effective["SessionID"] != "worker-a" {
+		t.Fatalf("expected worker-a effective commit, got %v", effective["SessionID"])
+	}
+	latestVisible := pathState["latest_visible"].(map[string]any)["commit"].(map[string]any)
+	if latestVisible["SessionID"] != "base" {
+		t.Fatalf("expected base latest visible commit, got %v", latestVisible["SessionID"])
+	}
+}
+
+func TestCLISubagentResultAutoDiscoversWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	executeCmd(t, "write", "--slate-dir", dir, "--workspace", "worker-a", "/mem/session/subagents/worker-a.md", "status: complete\nresult_path: /mem/session/results/worker-a.md\n")
+	executeCmd(t, "write", "--slate-dir", dir, "--workspace", "worker-a", "/mem/session/results/worker-a.md", "worker result")
+
+	out := executeCmd(t, "subagent", "result", "--slate-dir", dir, "/mem/session/subagents/worker-a.md")
+	if out != "worker result" {
+		t.Fatalf("unexpected result content: %q", out)
 	}
 }
 

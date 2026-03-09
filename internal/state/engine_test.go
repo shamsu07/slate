@@ -240,6 +240,80 @@ func TestHeadMinusNForPath(t *testing.T) {
 	}
 }
 
+func TestCurrentMinusNForPathFollowsEffectiveLineage(t *testing.T) {
+	e := newTestEngine(t)
+
+	baseV1, err := e.Write("base", "/mem/shared.md", []byte("base-v1"))
+	if err != nil {
+		t.Fatalf("write base v1: %v", err)
+	}
+	workerV1, err := e.Write("worker-a", "/mem/shared.md", []byte("worker-v1"))
+	if err != nil {
+		t.Fatalf("write worker v1: %v", err)
+	}
+	if _, err := e.Write("base", "/mem/shared.md", []byte("base-v2")); err != nil {
+		t.Fatalf("write base v2: %v", err)
+	}
+
+	current, err := e.CurrentMinusNForPath("worker-a", "/mem/shared.md", 0)
+	if err != nil {
+		t.Fatalf("current commit: %v", err)
+	}
+	if current != workerV1 {
+		t.Fatalf("current commit: got %s want %s", current, workerV1)
+	}
+
+	parent, err := e.CurrentMinusNForPath("worker-a", "/mem/shared.md", 1)
+	if err != nil {
+		t.Fatalf("current~1: %v", err)
+	}
+	if parent != baseV1 {
+		t.Fatalf("current~1: got %s want %s", parent, baseV1)
+	}
+
+	head, err := e.HeadMinusNForPath("worker-a", "/mem/shared.md", 0)
+	if err != nil {
+		t.Fatalf("head: %v", err)
+	}
+	if head == current {
+		t.Fatalf("expected latest visible head to differ from current effective commit")
+	}
+}
+
+func TestPathStateMarksShadowingNewerBase(t *testing.T) {
+	e := newTestEngine(t)
+
+	if _, err := e.Write("base", "/mem/shared.md", []byte("base-v1")); err != nil {
+		t.Fatalf("write base v1: %v", err)
+	}
+	if _, err := e.Write("worker-a", "/mem/shared.md", []byte("worker-v1")); err != nil {
+		t.Fatalf("write worker v1: %v", err)
+	}
+	if _, err := e.Write("base", "/mem/shared.md", []byte("base-v2")); err != nil {
+		t.Fatalf("write base v2: %v", err)
+	}
+
+	pathState, err := e.PathState("worker-a", "/mem/shared.md")
+	if err != nil {
+		t.Fatalf("path state: %v", err)
+	}
+	if pathState.Effective.Commit.SessionID != "worker-a" {
+		t.Fatalf("expected worker-a effective commit, got %s", pathState.Effective.Commit.SessionID)
+	}
+	if pathState.LatestVisible.Commit.SessionID != BaseWorkspaceID {
+		t.Fatalf("expected base latest visible commit, got %s", pathState.LatestVisible.Commit.SessionID)
+	}
+	if !pathState.Shadowed {
+		t.Fatal("expected shadowed=true")
+	}
+	if !pathState.ShadowingNewerBase {
+		t.Fatal("expected shadowing_newer_base=true")
+	}
+	if !strings.Contains(pathState.Warning, "newer base revision") {
+		t.Fatalf("expected warning to mention newer base revision, got %q", pathState.Warning)
+	}
+}
+
 func TestConcurrentWritesSamePath(t *testing.T) {
 	e := newTestEngine(t)
 

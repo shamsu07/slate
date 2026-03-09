@@ -14,6 +14,8 @@ var (
 	subagentStatusJSON bool
 	subagentListJSON   bool
 	subagentListRoot   string
+	subagentResultJSON bool
+	subagentResultFrom string
 )
 
 var subagentCmd = &cobra.Command{
@@ -31,11 +33,13 @@ Recognized fields are key:value lines such as:
 - updated_at:
 
 Use slate bootstrap subagent to print a ready-to-copy progress template.
+Use slate subagent result to read a worker result file from the owning workspace.
 `),
 	Example: strings.Join([]string{
 		"  slate bootstrap subagent --progress /mem/session/subagents/worker-1.md",
 		"  slate subagent list --json",
 		"  slate subagent status /mem/session/subagents/worker-1.md",
+		"  slate subagent result /mem/session/subagents/worker-1.md",
 	}, "\n"),
 }
 
@@ -136,10 +140,53 @@ var subagentListCmd = &cobra.Command{
 	},
 }
 
+var subagentResultCmd = &cobra.Command{
+	Use:   "result <status-path>",
+	Short: "Read a delegated agent result file without manually switching workspaces",
+	Long:  "Resolve one subagent status file, follow its result_path, and read the result content from the owning workspace. In base, Slate auto-discovers the owning workspace when the status path is unique.",
+	Example: strings.Join([]string{
+		"  slate subagent result /mem/session/subagents/worker-1.md",
+		"  slate subagent result --from-workspace worker-1 /mem/session/subagents/worker-1.md",
+	}, "\n"),
+	Args: cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, err := config.Load(cfgSlateDir)
+		if err != nil {
+			return fmt.Errorf("loading config: %w", err)
+		}
+		engine, workspace, err := openWorkspace(cfg)
+		if err != nil {
+			return err
+		}
+		defer engine.Close()
+
+		result, err := subagent.ReadResult(engine, workspace, args[0], subagentResultFrom)
+		if err != nil {
+			return err
+		}
+
+		if subagentResultJSON {
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{
+				"workspace":   result.Workspace,
+				"status_path": result.StatusPath,
+				"result_path": result.ResultPath,
+				"status":      result.Status,
+				"content":     string(result.Content),
+			})
+		}
+
+		_, err = cmd.OutOrStdout().Write(result.Content)
+		return err
+	},
+}
+
 func init() {
 	subagentStatusCmd.Flags().BoolVar(&subagentStatusJSON, "json", false, "print machine-readable JSON subagent status")
 	subagentListCmd.Flags().BoolVar(&subagentListJSON, "json", false, "print machine-readable JSON subagent listings")
 	subagentListCmd.Flags().StringVar(&subagentListRoot, "root", subagent.DefaultListRoot, "Slate root path to scan; the default /mem/session expands to the canonical subagent status roots")
+	subagentResultCmd.Flags().BoolVar(&subagentResultJSON, "json", false, "print machine-readable JSON result metadata and content")
+	subagentResultCmd.Flags().StringVar(&subagentResultFrom, "from-workspace", "", "workspace that owns the status file when resolving results from base")
 	subagentCmd.AddCommand(subagentListCmd)
 	subagentCmd.AddCommand(subagentStatusCmd)
+	subagentCmd.AddCommand(subagentResultCmd)
 }

@@ -73,6 +73,9 @@ var readCmd = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("reading %s: %w", args[0], err)
 		}
+		if pathState, err := workspace.PathState(args[0]); err == nil {
+			emitInteractivePathWarning(cmd, pathState)
+		}
 		_, err = cmd.OutOrStdout().Write(data)
 		return err
 	},

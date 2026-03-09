@@ -23,20 +23,23 @@ type FileSnapshot struct {
 }
 
 type ResolvedRevision struct {
-	Ref       string         `json:"ref"`
-	CommitID  state.CommitID `json:"commit_id,omitempty"`
-	Exists    bool           `json:"exists"`
-	Content   []byte         `json:"-"`
-	Timestamp string         `json:"timestamp,omitempty"`
+	Ref             string         `json:"ref"`
+	CommitID        state.CommitID `json:"commit_id,omitempty"`
+	Exists          bool           `json:"exists"`
+	Content         []byte         `json:"-"`
+	Timestamp       string         `json:"timestamp,omitempty"`
+	SourceWorkspace string         `json:"source_workspace,omitempty"`
+	Op              string         `json:"op,omitempty"`
 }
 
 type DiffResult struct {
-	Path     string           `json:"path"`
-	From     ResolvedRevision `json:"from"`
-	To       ResolvedRevision `json:"to"`
-	Diff     string           `json:"diff"`
-	Empty    bool             `json:"empty"`
-	Degraded bool             `json:"degraded"`
+	Path      string           `json:"path"`
+	From      ResolvedRevision `json:"from"`
+	To        ResolvedRevision `json:"to"`
+	PathState *state.PathState `json:"path_state,omitempty"`
+	Diff      string           `json:"diff"`
+	Empty     bool             `json:"empty"`
+	Degraded  bool             `json:"degraded"`
 }
 
 func (v *VFS) Snapshot(path string) (FileSnapshot, error) {
@@ -139,10 +142,10 @@ func (v *VFS) Diff(path, fromRef, toRef string) (DiffResult, error) {
 		return DiffResult{}, fmt.Errorf("%w: diff only supports files", state.ErrPathInvalid)
 	}
 	if fromRef == "" {
-		fromRef = "HEAD~1"
+		fromRef = "CURRENT~1"
 	}
 	if toRef == "" {
-		toRef = "HEAD"
+		toRef = "CURRENT"
 	}
 
 	from, err := v.resolveRevision(path, fromRef)
@@ -160,14 +163,20 @@ func (v *VFS) Diff(path, fromRef, toRef string) (DiffResult, error) {
 		from.Content,
 		to.Content,
 	)
-	return DiffResult{
+	result := DiffResult{
 		Path:     path,
 		From:     from,
 		To:       to,
 		Diff:     diffText,
 		Empty:    bytes.Equal(from.Content, to.Content) && from.Exists == to.Exists,
 		Degraded: degraded,
-	}, nil
+	}
+	if pathState, err := v.PathState(path); err == nil {
+		result.PathState = &pathState
+	} else if err != nil && err != state.ErrNotFound {
+		return DiffResult{}, err
+	}
+	return result, nil
 }
 
 func (v *VFS) resolveRevision(path, ref string) (ResolvedRevision, error) {
@@ -185,16 +194,26 @@ func (v *VFS) resolveRevision(path, ref string) (ResolvedRevision, error) {
 		return ResolvedRevision{}, err
 	}
 	return ResolvedRevision{
-		Ref:       ref,
-		CommitID:  revision.Commit.ID,
-		Exists:    revision.Exists,
-		Content:   revision.Content,
-		Timestamp: revision.Timestamp,
+		Ref:             ref,
+		CommitID:        revision.Commit.ID,
+		Exists:          revision.Exists,
+		Content:         revision.Content,
+		Timestamp:       revision.Timestamp,
+		SourceWorkspace: revision.Commit.SessionID,
+		Op:              revision.Commit.Op,
 	}, nil
 }
 
 func resolveRevisionCommit(engine *state.Engine, sessionID, path, ref string) (state.CommitID, error) {
 	switch {
+	case ref == "CURRENT":
+		return engine.CurrentMinusNForPath(sessionID, path, 0)
+	case strings.HasPrefix(ref, "CURRENT~"):
+		n, err := parseCurrentOffset(ref)
+		if err != nil {
+			return "", err
+		}
+		return engine.CurrentMinusNForPath(sessionID, path, n)
 	case ref == "HEAD":
 		return engine.HeadMinusNForPath(sessionID, path, 0)
 	case strings.HasPrefix(ref, "HEAD~"):
@@ -211,12 +230,14 @@ func resolveRevisionCommit(engine *state.Engine, sessionID, path, ref string) (s
 func normalizeRevisionRef(ref string) string {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
-		return "HEAD"
+		return "CURRENT"
 	}
 	upper := strings.ToUpper(ref)
 	switch {
 	case upper == "CURRENT":
-		return "HEAD"
+		return "CURRENT"
+	case strings.HasPrefix(upper, "CURRENT~"):
+		return upper
 	case upper == "EMPTY":
 		return "EMPTY"
 	case strings.HasPrefix(upper, "HEAD~"):
@@ -226,6 +247,14 @@ func normalizeRevisionRef(ref string) string {
 	default:
 		return ref
 	}
+}
+
+func parseCurrentOffset(ref string) (int, error) {
+	n, err := strconv.Atoi(strings.TrimPrefix(ref, "CURRENT~"))
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%w: invalid revision %q", state.ErrPathInvalid, ref)
+	}
+	return n, nil
 }
 
 func parseHeadOffset(ref string) (int, error) {

@@ -39,13 +39,16 @@ var diffCmd = &cobra.Command{
 				"result":    result,
 			})
 		}
+		if result.PathState != nil {
+			emitInteractivePathWarning(cmd, *result.PathState)
+		}
 		_, err = fmt.Fprint(cmd.OutOrStdout(), result.Diff)
 		return err
 	},
 }
 
 func init() {
-	diffCmd.Flags().StringVar(&diffFrom, "from", "", "from revision (commit id, HEAD, HEAD~N, or EMPTY)")
-	diffCmd.Flags().StringVar(&diffTo, "to", "", "to revision (commit id, HEAD, HEAD~N, or EMPTY)")
+	diffCmd.Flags().StringVar(&diffFrom, "from", "", "from revision (commit id, CURRENT, CURRENT~N, HEAD, HEAD~N, or EMPTY)")
+	diffCmd.Flags().StringVar(&diffTo, "to", "", "to revision (commit id, CURRENT, CURRENT~N, HEAD, HEAD~N, or EMPTY)")
 	diffCmd.Flags().BoolVar(&diffJSON, "json", false, "print machine-readable JSON diff metadata")
 }

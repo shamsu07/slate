@@ -333,6 +333,38 @@ func TestVFSDiffRejectsHiddenCommit(t *testing.T) {
 	}
 }
 
+func TestVFSDiffDefaultsToCurrentLineage(t *testing.T) {
+	v := newTestVFS(t)
+	worker := v.WithSession("worker-a")
+
+	if err := v.Write("/mem/shared.md", []byte("base-v1\n")); err != nil {
+		t.Fatalf("write base v1: %v", err)
+	}
+	if err := worker.Write("/mem/shared.md", []byte("worker-v1\n")); err != nil {
+		t.Fatalf("write worker v1: %v", err)
+	}
+	if err := v.Write("/mem/shared.md", []byte("base-v2\n")); err != nil {
+		t.Fatalf("write base v2: %v", err)
+	}
+
+	result, err := worker.Diff("/mem/shared.md", "", "")
+	if err != nil {
+		t.Fatalf("diff: %v", err)
+	}
+	if result.From.Ref != "CURRENT~1" || result.To.Ref != "CURRENT" {
+		t.Fatalf("unexpected default refs: %+v", result)
+	}
+	if !strings.Contains(result.Diff, "-base-v1") || !strings.Contains(result.Diff, "+worker-v1") {
+		t.Fatalf("unexpected diff output: %s", result.Diff)
+	}
+	if result.PathState == nil || !result.PathState.ShadowingNewerBase {
+		t.Fatalf("expected path state to report newer base shadowing, got %+v", result.PathState)
+	}
+	if result.To.SourceWorkspace != "worker-a" {
+		t.Fatalf("expected current revision from worker-a, got %s", result.To.SourceWorkspace)
+	}
+}
+
 func TestVFSDiffMarksDegradedForLargeInputs(t *testing.T) {
 	v := newTestVFS(t)
 

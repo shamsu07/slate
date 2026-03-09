@@ -209,6 +209,10 @@ func TestAPIDiscovery(t *testing.T) {
 	if diff["path"] != "/_api/v1/diff/{path...}" {
 		t.Fatalf("unexpected diff path: %v", diff["path"])
 	}
+	query := diff["query"].(map[string]any)
+	if !strings.Contains(query["from"].(string), "CURRENT") {
+		t.Fatalf("expected CURRENT revision docs, got %v", query["from"])
+	}
 	restore := files["restore"].(map[string]any)
 	if restore["path"] != "/_api/v1/restore/{path...}" {
 		t.Fatalf("unexpected restore path: %v", restore["path"])
@@ -601,6 +605,37 @@ func TestAPIDiff(t *testing.T) {
 	}
 }
 
+func TestAPIDiffDefaultsToCurrentLineage(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/shared.md", "base-v1\n")
+	doReqWithHeaders(t, h, "PUT", "/_api/v1/files/mem/shared.md", "worker-v1\n", map[string]string{
+		workspaceHeader: "worker-a",
+	})
+	doReq(t, h, "PUT", "/_api/v1/files/mem/shared.md", "base-v2\n")
+
+	w := doReqWithHeaders(t, h, "GET", "/_api/v1/diff/mem/shared.md", "", map[string]string{
+		workspaceHeader: "worker-a",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("diff status %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	result := m["result"].(map[string]any)
+	if result["path_state"] == nil {
+		t.Fatalf("expected path_state metadata, got %v", result)
+	}
+	from := result["from"].(map[string]any)
+	to := result["to"].(map[string]any)
+	if from["ref"] != "CURRENT~1" || to["ref"] != "CURRENT" {
+		t.Fatalf("unexpected default refs: from=%v to=%v", from["ref"], to["ref"])
+	}
+	diff := result["diff"].(string)
+	if !strings.Contains(diff, "-base-v1") || !strings.Contains(diff, "+worker-v1") {
+		t.Fatalf("unexpected diff body: %s", diff)
+	}
+}
+
 func TestAPIDiffRejectsHiddenCommit(t *testing.T) {
 	h, _ := newTestHandler(t)
 
@@ -756,6 +791,32 @@ func TestAPISubagentListRespectsWorkspaceHeader(t *testing.T) {
 	entry := entries[0].(map[string]any)
 	if entry["workspace"] != "agent-a" {
 		t.Fatalf("expected agent-a entry, got %v", entry["workspace"])
+	}
+}
+
+func TestAPIFileGetSetsPathStateHeaders(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	doReq(t, h, "PUT", "/_api/v1/files/mem/shared.md", "base-v1")
+	doReqWithHeaders(t, h, "PUT", "/_api/v1/files/mem/shared.md", "worker-v1", map[string]string{
+		workspaceHeader: "worker-a",
+	})
+	doReq(t, h, "PUT", "/_api/v1/files/mem/shared.md", "base-v2")
+
+	w := doReqWithHeaders(t, h, "GET", "/_api/v1/files/mem/shared.md", "", map[string]string{
+		workspaceHeader: "worker-a",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("get status %d: %s", w.Code, w.Body.String())
+	}
+	if w.Header().Get("X-Slate-Effective-Workspace") != "worker-a" {
+		t.Fatalf("expected worker-a effective workspace header, got %q", w.Header().Get("X-Slate-Effective-Workspace"))
+	}
+	if w.Header().Get("X-Slate-Latest-Visible-Workspace") != state.BaseWorkspaceID {
+		t.Fatalf("expected base latest visible workspace header, got %q", w.Header().Get("X-Slate-Latest-Visible-Workspace"))
+	}
+	if w.Header().Get("X-Slate-Shadowing-Newer-Base") != "true" {
+		t.Fatalf("expected shadowing header, got %q", w.Header().Get("X-Slate-Shadowing-Newer-Base"))
 	}
 }
 

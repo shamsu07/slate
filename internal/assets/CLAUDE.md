@@ -14,9 +14,10 @@ You are operating inside a Slate agentic filesystem.
 2. **Use the simplest available interface.** Start with the `slate` CLI and `/mem/...` paths. If the mount is available and you need shell-native tools, use `~/slate/...`.
 3. **Check readiness before assuming Slate is down.** If the local API or mount seems unavailable, run `slate status --json` before falling back or failing. `slate doctor` is the human-readable diagnosis path. A failed mount is non-fatal when `mount_required` is `false`.
 4. **One file per concern.** Keep files focused. Use directories for grouping.
-5. **Check history.** Previous versions are at `~/slate/.history/HEAD~N/mem/path`. Use `cat` to review what changed.
+5. **Check state and history through the CLI first.** Use `slate stat /mem/...` to see the effective workspace revision, whether a newer base revision is hidden, and `slate history` or `slate diff` to review what changed. The mounted `~/.history/...` path is optional.
 6. **Treat files as shared state.** Read before you overwrite, and leave concise updates in files so the next step can continue from disk.
 7. **Use explicit workspaces for concurrent workflows.** Direct CLI and API calls can target a named workspace. The mounted filesystem stays on `base`.
+8. **Avoid accidental shadowing.** If you write the same path in a named workspace and in `base`, the workspace copy hides later base updates for that path. Run `slate stat /mem/...` when a shared file looks stale.
 
 ## Optional Mounted Layout
 
@@ -46,11 +47,14 @@ slate read /mem/CLAUDE.md
 # CLI list
 slate ls /mem
 
+# CLI file state and shadowing
+slate stat /mem/plan.md
+
 # CLI search
 slate search "token" /mem
 
 # CLI diff
-slate diff /mem/plan.md --from HEAD~1 --to HEAD
+slate diff /mem/plan.md --from CURRENT~1 --to CURRENT
 
 # CLI watch
 slate watch /mem/plan.md --json
@@ -87,6 +91,9 @@ slate subagent list --json
 
 # Parse a shared subagent status file
 slate subagent status /mem/session/subagents/worker-1.md --json
+
+# Read a worker result file from its owning workspace
+slate subagent result /mem/session/subagents/worker-1.md
 
 # Shared subagent status convention
 cat <<'EOF' | slate write /mem/session/subagents/worker-1.md

@@ -20,20 +20,14 @@ func (e *Engine) LatestCommitForPath(sessionID, path string) (Commit, error) {
 	}
 	defer e.endRead()
 
-	var commit Commit
-	err = e.reader.QueryRow(`
-		SELECT c.id, COALESCE(c.parent_id, ''), c.session_id, c.path, c.op, c.timestamp
-		FROM file_entries fe
-		JOIN commits c ON fe.commit_id = c.id
-		WHERE fe.path = ? AND fe.session_id IN (?, 'base')
-		ORDER BY CASE WHEN fe.session_id = ? THEN 0 ELSE 1 END, fe.id DESC
-		LIMIT 1`,
-		path, sessionID, sessionID,
-	).Scan(&commit.ID, &commit.ParentID, &commit.SessionID, &commit.Path, &commit.Op, &commit.Timestamp)
+	revision, err := e.queryLatestRevisionEffective(sessionID, path)
 	if err == sql.ErrNoRows {
 		return Commit{}, ErrNotFound
 	}
-	return commit, err
+	if err != nil {
+		return Commit{}, err
+	}
+	return revision.Commit, nil
 }
 
 func (e *Engine) RevisionAt(sessionID, path string, commitID CommitID) (Revision, error) {

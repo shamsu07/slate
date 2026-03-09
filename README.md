@@ -52,6 +52,8 @@ Semantics:
 - `base` is the default workspace
 - each named workspace is an isolated overlay on top of `base`
 - reads fall back to `base` until that workspace writes its own version of a path
+- once a named workspace writes the same path as `base`, that path is shadowed in that workspace until you restore or overwrite it there
+- use `slate stat /mem/...` to see the effective workspace revision, the latest visible commit, and whether a newer base update is hidden behind a workspace-local shadow
 - history, restore, stats, audit, watch, and diff are all scoped to the effective workspace
 - the mounted `~/slate` filesystem remains bound to `base`
 
@@ -70,6 +72,7 @@ Examples below use bare `slate`. If it is not on `PATH`, substitute `./bin/slate
 
 ```bash
 slate ls /mem
+slate stat /mem/CLAUDE.md
 slate search "todo" /mem
 slate read /mem/CLAUDE.md
 slate cat /mem/CLAUDE.md
@@ -81,13 +84,14 @@ EOF
 echo "from stdin" | slate write /mem/stdin.md
 slate rm /mem/stdin.md
 slate history /mem/notes.md --json
-slate diff /mem/notes.md --from HEAD~1 --to HEAD
+slate diff /mem/notes.md --from CURRENT~1 --to CURRENT
 slate watch /mem/notes.md --json
 slate restore /mem/notes.md --head 0
 slate restore /mem/notes.md --head 1
 slate restore /mem/notes.md --commit COMMIT_ID
 slate subagent list --json
 slate subagent status /mem/session/subagents/worker-1.md --json
+slate subagent result /mem/session/subagents/worker-1.md
 slate status --json
 slate doctor
 slate bootstrap subagent --task "implement retrykit core" --progress /mem/session/subagents/worker-1.md --context /mem/plan.md
@@ -98,10 +102,13 @@ slate --workspace agent-a write /mem/plan.md "isolated plan"
 `slate doctor` is the human-readable diagnosis path. It explains whether the daemon is running, whether the API is reachable, whether mount failure is optional, and what to do next.
 `slate daemon --mount` enables the optional WebDAV mount mode for that daemon run.
 `slate write` accepts either an inline content argument or piped stdin. `--stdin` is still available when you want to force stdin mode explicitly.
-`slate search` searches current workspace files without requiring the mount. `slate bootstrap subagent` prints a compact instruction block for delegated agents.
+`slate search` searches current workspace files without requiring the mount. `slate stat` shows whether the current workspace is shadowing a newer base revision. `slate bootstrap subagent` prints a compact CLI-first instruction block for delegated agents.
 `slate watch` blocks until one file changes. `slate diff` shows a unified diff between two revisions. `slate subagent status` parses the shared `status:` file convention without NLP. `slate subagent list` scans parsed status files across all known workspaces by default and honors `--workspace` as a filter when you set it.
+`slate subagent result` lets a coordinator in `base` read a worker result file from the owning workspace without manually switching workspaces first.
 
 ## API
+
+Use the API when your caller is HTTP-only or cannot execute the local Slate CLI. Shell-capable agents should stay on the CLI first.
 
 All endpoints live under `/_api/v1/` on the same port as WebDAV (default `36587`).
 `GET /_api/v1/help` returns a concise plain-text index for humans. `GET /_api/v1` and `GET /_api/v1/actions` return pretty-printed JSON for agents and operators.
@@ -125,7 +132,7 @@ curl "http://localhost:36587/_api/v1/watch/mem/notes.md?timeout_ms=30000"
 curl http://localhost:36587/_api/v1/stat/mem/notes.md
 curl http://localhost:36587/_api/v1/history/mem/notes.md?limit=10
 curl http://localhost:36587/_api/v1/version/mem/notes.md?commit=COMMIT_ID
-curl "http://localhost:36587/_api/v1/diff/mem/notes.md?from=HEAD~1&to=HEAD"
+curl "http://localhost:36587/_api/v1/diff/mem/notes.md?from=CURRENT~1&to=CURRENT"
 curl -X POST http://localhost:36587/_api/v1/restore/mem/notes.md \
   -d '{"head":0}'
 curl -X POST http://localhost:36587/_api/v1/restore/mem/notes.md \
@@ -181,6 +188,7 @@ The exec and HTTP actions can also be constrained through local config:
 
 For `exec`, the returned `cwd` is the effective working directory used for the process, even when the request omits `cwd`.
 `stdout` and `stderr` are always present in the JSON response, even when empty.
+For revision selectors, `CURRENT` means the effective file content for this workspace and `HEAD` means the newest visible commit across this workspace and `base`.
 
 Errors are machine-readable:
 

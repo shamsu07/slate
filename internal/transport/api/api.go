@@ -146,7 +146,7 @@ func (h *Handler) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 		"workspace": map[string]any{
 			"header":  workspaceHeader,
 			"default": state.BaseWorkspaceID,
-			"note":    "CLI and API operations default to the base workspace; API callers can override per request with X-Slate-Workspace",
+			"note":    "Use the Slate CLI first; API callers can override the default base workspace per request with X-Slate-Workspace",
 		},
 		"actions": map[string]any{
 			"path":        "/_api/v1/actions",
@@ -223,8 +223,8 @@ func (h *Handler) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 				"path":        "/_api/v1/diff/{path...}",
 				"description": "Get a unified diff between two revisions of one file",
 				"query": map[string]any{
-					"from": "optional revision selector: commit id, HEAD, HEAD~N, or EMPTY",
-					"to":   "optional revision selector: commit id, HEAD, HEAD~N, or EMPTY",
+					"from": "optional revision selector: commit id, CURRENT, CURRENT~N, HEAD, HEAD~N, or EMPTY",
+					"to":   "optional revision selector: commit id, CURRENT, CURRENT~N, HEAD, HEAD~N, or EMPTY",
 				},
 			},
 			"restore": map[string]any{
@@ -284,6 +284,10 @@ Path forms:
 - CLI and API paths use /mem/... (example: /mem/notes.md)
 - Mounted filesystem paths use ~/slate/mem/... when optional WebDAV mount mode is enabled and succeeds
 
+CLI first:
+- prefer slate ls/read/write/search/stat/history/diff before reaching for HTTP
+- use the API when your caller is HTTP-only or cannot execute the local CLI
+
 Discovery:
 - GET /_api/v1
 - GET /_api/v1/help
@@ -306,7 +310,7 @@ Files:
 - GET    /_api/v1/stat/{path...}
 - GET    /_api/v1/history/{path...}?limit=10
 - GET    /_api/v1/version/{path...}?commit=COMMIT_ID
-- GET    /_api/v1/diff/{path...}?from=HEAD~1&to=HEAD
+- GET    /_api/v1/diff/{path...}?from=CURRENT~1&to=CURRENT
 - POST   /_api/v1/restore/{path...}
 
 Actions:
@@ -319,6 +323,8 @@ Notes:
 - /_api/v1/files/* is the direct resource interface for normal file IO
 - /_api/v1/actions/read and /_api/v1/actions/write are action-shaped equivalents for callers that only speak POST action invocations
 - mount_status=failed is non-fatal when mount_required=false
+- CURRENT means the effective file content for this workspace
+- HEAD means the newest visible commit across this workspace and base
 
 Stats:
 - GET /_api/v1/stats
@@ -531,6 +537,9 @@ func (h *Handler) handleFileGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := "/" + r.PathValue("path")
+	if pathState, err := workspace.PathState(path); err == nil {
+		setPathStateHeaders(w, pathState)
+	}
 	data, err := workspace.Read(path)
 	if err != nil {
 		writePathError(w, err, path)
@@ -589,13 +598,17 @@ func (h *Handler) handleStat(w http.ResponseWriter, r *http.Request) {
 		writePathError(w, err, path)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"workspace": workspace.SessionID(),
 		"path":      meta.Path,
 		"size":      meta.Size,
 		"mod_time":  meta.ModTime,
 		"commit_id": meta.CommitID,
-	})
+	}
+	if pathState, err := workspace.PathState(path); err == nil {
+		payload["path_state"] = pathState
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
@@ -694,7 +707,11 @@ func (h *Handler) handleHistory(w http.ResponseWriter, r *http.Request) {
 		writeErrorPayload(w, http.StatusInternalServerError, "internal", err.Error(), map[string]any{"path": path})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"workspace": workspace.SessionID(), "commits": commits})
+	payload := map[string]any{"workspace": workspace.SessionID(), "commits": commits}
+	if pathState, err := workspace.PathState(path); err == nil {
+		payload["path_state"] = pathState
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (h *Handler) handleVersion(w http.ResponseWriter, r *http.Request) {
@@ -936,6 +953,16 @@ func writeErrorPayload(w http.ResponseWriter, status int, code, message string, 
 		payload[key] = value
 	}
 	writeJSON(w, status, payload)
+}
+
+func setPathStateHeaders(w http.ResponseWriter, pathState state.PathState) {
+	w.Header().Set("X-Slate-Effective-Commit", pathState.Effective.Commit.ID)
+	w.Header().Set("X-Slate-Effective-Workspace", pathState.Effective.Commit.SessionID)
+	w.Header().Set("X-Slate-Latest-Visible-Commit", pathState.LatestVisible.Commit.ID)
+	w.Header().Set("X-Slate-Latest-Visible-Workspace", pathState.LatestVisible.Commit.SessionID)
+	if pathState.ShadowingNewerBase {
+		w.Header().Set("X-Slate-Shadowing-Newer-Base", "true")
+	}
 }
 
 type responseRecorder struct {

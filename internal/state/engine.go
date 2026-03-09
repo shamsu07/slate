@@ -340,7 +340,7 @@ func (e *Engine) CommitLog(sessionID, path string, limit int) ([]Commit, error) 
 		SELECT id, COALESCE(parent_id, ''), session_id, path, op, timestamp
 		FROM commits
 		WHERE path = ? AND session_id IN (?, 'base')
-		ORDER BY timestamp DESC
+		ORDER BY timestamp DESC, id DESC
 		LIMIT ?`,
 		path, sessionID, limit,
 	)
@@ -420,7 +420,7 @@ func (e *Engine) HeadMinusNForPath(sessionID, path string, n int) (CommitID, err
 	err = e.reader.QueryRow(`
 		SELECT id FROM commits
 		WHERE path = ? AND session_id IN (?, 'base')
-		ORDER BY timestamp DESC
+		ORDER BY timestamp DESC, id DESC
 		LIMIT 1 OFFSET ?`,
 		path, sessionID, n,
 	).Scan(&id)
@@ -435,7 +435,7 @@ func latestCommitID(tx *sql.Tx, sessionID, path string) (string, error) {
 	err := tx.QueryRow(`
 		SELECT id FROM commits
 		WHERE path = ? AND session_id IN (?, 'base')
-		ORDER BY timestamp DESC LIMIT 1`,
+		ORDER BY timestamp DESC, id DESC LIMIT 1`,
 		path, sessionID,
 	).Scan(&id)
 	if err == sql.ErrNoRows {

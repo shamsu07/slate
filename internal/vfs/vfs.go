@@ -135,6 +135,23 @@ func (v *VFS) Stat(path string) (*state.FileMeta, error) {
 	return nil, state.ErrNotFound
 }
 
+func (v *VFS) PathState(path string) (state.PathState, error) {
+	path = cleanPath(path)
+	if err := validatePath(path); err != nil {
+		return state.PathState{}, err
+	}
+	if _, ok := parseHistoryPath(path); ok {
+		return state.PathState{}, fmt.Errorf("%w: path state does not support history paths", state.ErrPathInvalid)
+	}
+	if err := v.ValidateWorkspacePath(path); err != nil {
+		return state.PathState{}, err
+	}
+	if v.IsDir(path) {
+		return state.PathState{}, fmt.Errorf("%w: path state only supports files", state.ErrPathInvalid)
+	}
+	return v.engine.PathState(v.sessionID, path)
+}
+
 func (v *VFS) IsDir(path string) bool {
 	path = cleanPath(path)
 
