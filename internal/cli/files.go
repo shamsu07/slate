@@ -6,10 +6,9 @@ import (
 	"io"
 	"os"
 
-	"github.com/shxms/slate/internal/provider"
-	"github.com/shxms/slate/internal/provider/memory"
 	"github.com/shxms/slate/internal/state"
 	"github.com/shxms/slate/internal/vfs"
+	"github.com/shxms/slate/internal/workspace"
 	"github.com/shxms/slate/pkg/config"
 	"github.com/spf13/cobra"
 )
@@ -167,11 +166,12 @@ func openWorkspace(cfg config.Config) (*state.Engine, *vfs.VFS, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	mem := memory.New(engine)
-	workspace := vfs.New(engine, workspaceID, map[string]provider.Provider{
-		mem.Prefix(): mem,
-	})
-	return engine, workspace, nil
+	v, err := workspace.NewVFS(cfg, engine, workspaceID)
+	if err != nil {
+		engine.Close()
+		return nil, nil, err
+	}
+	return engine, v, nil
 }
 
 func shouldAutoReadStdin(r io.Reader) bool {

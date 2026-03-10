@@ -17,6 +17,7 @@ import (
 	"github.com/shxms/slate/internal/provider/memory"
 	"github.com/shxms/slate/internal/state"
 	"github.com/shxms/slate/internal/vfs"
+	"github.com/shxms/slate/internal/workspace"
 	"github.com/shxms/slate/pkg/config"
 )
 
@@ -32,12 +33,10 @@ func newTestHandlerWithConfig(t *testing.T, cfg config.Config) (*Handler, *state
 		t.Fatalf("open engine: %v", err)
 	}
 	t.Cleanup(func() { e.Close() })
-
-	mem := memory.New(e)
-	providers := map[string]provider.Provider{
-		mem.Prefix(): mem,
+	v, err := workspace.NewVFS(cfg, e, "base")
+	if err != nil {
+		t.Fatalf("create workspace: %v", err)
 	}
-	v := vfs.New(e, "base", providers)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	h := NewWithDependencies(v, e, cfg, nil, logger)
 	return h, e
@@ -162,6 +161,16 @@ func TestAPIDiscovery(t *testing.T) {
 	if workspace["header"] != workspaceHeader {
 		t.Fatalf("unexpected workspace header contract: %v", workspace)
 	}
+	namespaces := m["namespaces"].(map[string]any)
+	if namespaces["context"] != "/mem/..." {
+		t.Fatalf("unexpected context namespace: %v", namespaces["context"])
+	}
+	if namespaces["mounts"] != "/mnt/<name>/..." {
+		t.Fatalf("unexpected mounts namespace: %v", namespaces["mounts"])
+	}
+	if namespaces["system"] != "/sys/mounts/<name>/..." {
+		t.Fatalf("unexpected system namespace: %v", namespaces["system"])
+	}
 
 	actionsRoot := m["actions"].(map[string]any)
 	if actionsRoot["path"] != "/_api/v1/actions" {
@@ -241,7 +250,7 @@ func TestAPIHelp(t *testing.T) {
 	if !strings.Contains(body, "Slate API Index") {
 		t.Fatalf("missing title in help body: %q", body)
 	}
-	if !strings.Contains(body, "/mem/...") || !strings.Contains(body, "~/slate/mem/...") {
+	if !strings.Contains(body, "/mem/...") || !strings.Contains(body, "/mnt/<name>/...") || !strings.Contains(body, "/sys/mounts/<name>/...") || !strings.Contains(body, "~/slate/...") {
 		t.Fatalf("missing path guidance in help body: %q", body)
 	}
 	if !strings.Contains(body, "/_api/v1/actions/exec") {

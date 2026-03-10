@@ -47,7 +47,7 @@ var statusCmd = &cobra.Command{
 Show whether the daemon process exists, whether status.json is present, and whether
 the local HTTP API is reachable.
 
-Direct CLI file commands use /mem/... paths without the daemon. Start the daemon only
+Direct CLI file commands use /mem/..., /mnt/..., and /sys/... paths without the daemon. Start the daemon only
 when you need the HTTP API or the optional WebDAV mount. In --json output,
 direct_cli_available=true means mountless CLI file access is still usable even if
 running=false and reachable=false.
@@ -126,14 +126,14 @@ func printStatus(cmd *cobra.Command, out statusOutput) error {
 		} else if out.HealthError != "" {
 			fmt.Fprintf(cmd.OutOrStdout(), "  API:       unreachable (%s)\n", out.HealthError)
 			if out.DirectCLIAvailable {
-				fmt.Fprintln(cmd.OutOrStdout(), "  Direct:    CLI file commands still work with /mem/... paths")
+				fmt.Fprintln(cmd.OutOrStdout(), "  Direct:    CLI file commands still work with /mem/..., /mnt/..., and /sys/... paths")
 			} else {
 				fmt.Fprintf(cmd.OutOrStdout(), "  Direct:    unavailable (%s)\n", out.DirectCLINote)
 			}
 		} else {
 			fmt.Fprintf(cmd.OutOrStdout(), "  API:       unreachable\n")
 			if out.DirectCLIAvailable {
-				fmt.Fprintln(cmd.OutOrStdout(), "  Direct:    CLI file commands still work with /mem/... paths")
+				fmt.Fprintln(cmd.OutOrStdout(), "  Direct:    CLI file commands still work with /mem/..., /mnt/..., and /sys/... paths")
 			} else {
 				fmt.Fprintf(cmd.OutOrStdout(), "  Direct:    unavailable (%s)\n", out.DirectCLINote)
 			}

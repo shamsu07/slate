@@ -49,13 +49,15 @@ var bootstrapSubagentCmd = &cobra.Command{
 		body.WriteString("You are working in a project that uses Slate for shared state.\n\n")
 		body.WriteString("Start here:\n")
 		fmt.Fprintf(&body, "- %s status --json\n", slateCmd)
-		body.WriteString("- if status shows direct_cli_available=true, you can keep using slate ls/read/write /mem/... even when running=false and reachable=false\n")
+		body.WriteString("- if status shows direct_cli_available=true, you can keep using slate ls/read/write on /mem/..., /mnt/..., and /sys/... even when running=false and reachable=false\n")
 		fmt.Fprintf(&body, "- %s ls /mem\n", slateCmd)
+		fmt.Fprintf(&body, "- %s ls /mnt\n", slateCmd)
 		if usesBareSlateInvocation() {
 			body.WriteString("- if `slate` is not on PATH, replace it below with the executable you used to start the daemon, for example `./bin/slate`\n")
 		}
 		body.WriteString("\nPath rules:\n")
-		body.WriteString("- prefer the Slate CLI with /mem/... paths for first contact\n")
+		body.WriteString("- prefer the Slate CLI with /mem/... paths for writable context and /mnt/<name>/... for mounted API reads\n")
+		body.WriteString("- inspect mount manifests, health, and cached node metadata under /sys/mounts/<name>/...\n")
 		body.WriteString("- use ~/slate/mem/... only when the mount is available\n")
 		body.WriteString("- a failed mount is non-fatal when mount_required is false in status output\n")
 		body.WriteString("\nShared progress:\n")
@@ -71,6 +73,7 @@ var bootstrapSubagentCmd = &cobra.Command{
 		}
 		body.WriteString("\nUseful commands:\n")
 		fmt.Fprintf(&body, "- %s ls /mem\n", slateCmd)
+		fmt.Fprintf(&body, "- %s ls /mnt\n", slateCmd)
 		fmt.Fprintf(&body, "- %s stat /mem/CLAUDE.md\n", slateCmd)
 		fmt.Fprintf(&body, "- %s read %s\n", slateCmd, progressPath)
 		fmt.Fprintf(&body, "- %s history %s --json\n", slateCmd, progressPath)

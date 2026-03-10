@@ -19,12 +19,13 @@ const (
 )
 
 type Config struct {
-	SlateDir         string       `json:"slate_dir"`
-	MountEnabled     bool         `json:"mount_enabled,omitempty"`
-	MountPoint       string       `json:"mount_point"`
-	WebDAVPort       int          `json:"webdav_port"`
-	AllowHTTPActions bool         `json:"allow_http_actions,omitempty"`
-	ActionPolicy     ActionPolicy `json:"action_policy,omitempty"`
+	SlateDir         string                 `json:"slate_dir"`
+	MountEnabled     bool                   `json:"mount_enabled,omitempty"`
+	MountPoint       string                 `json:"mount_point"`
+	WebDAVPort       int                    `json:"webdav_port"`
+	AllowHTTPActions bool                   `json:"allow_http_actions,omitempty"`
+	ActionPolicy     ActionPolicy           `json:"action_policy,omitempty"`
+	AuthProfiles     map[string]AuthProfile `json:"auth_profiles,omitempty"`
 }
 
 type ActionPolicy struct {
@@ -32,6 +33,13 @@ type ActionPolicy struct {
 	AllowedExecRoots    []string `json:"allowed_exec_roots,omitempty"`
 	MaxExecTimeoutMS    int      `json:"max_exec_timeout_ms,omitempty"`
 	MaxHTTPTimeoutMS    int      `json:"max_http_timeout_ms,omitempty"`
+}
+
+type AuthProfile struct {
+	Type   string `json:"type"`
+	EnvVar string `json:"env_var,omitempty"`
+	Header string `json:"header,omitempty"`
+	Prefix string `json:"prefix,omitempty"`
 }
 
 func DefaultSlateDir() string {
@@ -69,6 +77,10 @@ func (c Config) PIDPath() string {
 
 func (c Config) ConfigPath() string {
 	return filepath.Join(c.SlateDir, ConfigFileName)
+}
+
+func (c Config) MountsDir() string {
+	return filepath.Join(c.SlateDir, "mounts")
 }
 
 func Load(slateDir string) (Config, error) {

@@ -41,7 +41,7 @@ If bare `slate` is not on your `PATH`, keep using `./bin/slate` or install it on
 
 Path forms:
 - mounted filesystem paths use `~/slate/mem/...` only when mount mode is enabled and succeeds
-- Slate CLI and API paths use `/mem/...`
+- Slate CLI and API paths use `/mem/...` for local context, `/mnt/<name>/...` for materialized API mounts, and `/sys/mounts/<name>/...` for mount runtime state
 - named workspaces are selected with `--workspace` in the CLI or `X-Slate-Workspace` in the API
 
 ## Workspaces
@@ -72,6 +72,9 @@ Examples below use bare `slate`. If it is not on `PATH`, substitute `./bin/slate
 
 ```bash
 slate ls /mem
+slate ls /mnt
+slate mount list
+slate auth list
 slate stat /mem/CLAUDE.md
 slate search "todo" /mem
 slate read /mem/CLAUDE.md
@@ -103,11 +106,84 @@ slate --workspace agent-a write /mem/plan.md "isolated plan"
 `slate status --json` reads the local readiness file written by the daemon and reports operator details such as the DB path, config path, PID path, active action policy, mount state, and whether the mount is required.
 `slate doctor` is the human-readable diagnosis path. It explains whether the daemon is running, whether the API is reachable, whether mount failure is optional, and what to do next.
 `slate daemon --mount` enables the optional WebDAV mount mode for that daemon run.
+`slate auth` manages secret references for mounted API profiles without storing raw tokens in mount manifests. `slate mount` manages declarative mounted API manifests.
 `slate write` accepts either an inline content argument or piped stdin. `--stdin` is still available when you want to force stdin mode explicitly.
 `slate http` makes one outbound HTTP request directly from the CLI without requiring the daemon. Outbound HTTP is disabled by default; set `allow_http_actions` to `true` in config first. CLI HTTP requests are still logged through the normal Slate action audit path.
 `slate search` searches current workspace files without requiring the mount. `slate stat` shows whether the current workspace is shadowing a newer base revision. `slate bootstrap subagent` prints a compact CLI-first instruction block for delegated agents.
 `slate watch` blocks until one file changes. `slate diff` shows a unified diff between two revisions. `slate subagent status` parses the shared `status:` file convention without NLP. `slate subagent list` scans parsed status files across all known workspaces by default and honors `--workspace` as a filter when you set it.
 `slate subagent result` lets a coordinator in `base` read a worker result file from the owning workspace without manually switching workspaces first.
+
+## Mounted APIs
+
+Mounted APIs are CLI-first and file-native. Humans register auth profiles and mount manifests. Agents then use normal file commands against `/mnt/<name>/...` and `/sys/mounts/<name>/...`.
+
+Current implementation notes:
+- only `rest` mounts are implemented
+- mount manifests are stored under `~/.slate/mounts`
+- auth profiles reference environment variables instead of storing raw secrets in manifests
+- mounted resource files are read-only projections; remote queries and mutations go through explicit job directories
+- mounted remote calls obey the existing outbound HTTP policy; set `allow_http_actions: true` and use `action_policy.max_http_timeout_ms` when you need tighter ceilings
+
+Example auth profile:
+
+```bash
+export GITHUB_TOKEN=...
+slate auth add-header-env github-token --env GITHUB_TOKEN --header Authorization --prefix "Bearer"
+slate auth inspect github-token
+```
+
+Example mount manifest:
+
+```json
+{
+  "name": "demo",
+  "kind": "rest",
+  "base_url": "https://api.example.com",
+  "auth_profile": "github-token",
+  "collections": [
+    {
+      "name": "items",
+      "path": "/items",
+      "summary": "Remote collection of items",
+      "item_path": "/items/{id}",
+      "items_field": "items"
+    }
+  ],
+  "resources": [
+    {
+      "name": "item",
+      "path": "/items/{id}",
+      "summary": "One remote item"
+    }
+  ],
+  "actions": [
+    {
+      "name": "create_item",
+      "method": "POST",
+      "path": "/items",
+      "summary": "Create one remote item"
+    }
+  ]
+}
+```
+
+Example workflow:
+
+```bash
+slate mount add -f demo.mount.json
+slate mount list
+slate ls /mnt
+slate ls /mnt/demo/items
+slate read /mnt/demo/items/123/data.json
+slate read /mnt/demo/items/123/_meta.yaml
+slate read /sys/mounts/demo/health.json
+cat <<'EOF' | slate write /mnt/demo/.actions/create_item/jobs/job-1/input.json
+{"name":"example"}
+EOF
+slate read /mnt/demo/.actions/create_item/jobs/job-1/status.json
+slate read /mnt/demo/.actions/create_item/jobs/job-1/result.json
+slate mount refresh demo /mnt/demo/items/123
+```
 
 ## API
 

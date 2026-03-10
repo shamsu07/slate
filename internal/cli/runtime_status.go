@@ -233,7 +233,7 @@ func cleanupRuntimeFiles(cfg config.Config) error {
 }
 
 func probeDirectCLIAvailability(cfg config.Config) (bool, string) {
-	const okNote = "CLI file commands use /mem/... paths and auto-initialize local storage without the daemon"
+	const okNote = "CLI file commands use /mem/..., /mnt/..., and /sys/... paths and auto-initialize local storage without the daemon"
 
 	slateDirExisted := pathExists(cfg.SlateDir)
 	configExisted := pathExists(cfg.ConfigPath())

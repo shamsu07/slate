@@ -148,6 +148,11 @@ func (h *Handler) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 			"default": state.BaseWorkspaceID,
 			"note":    "Use the Slate CLI first; API callers can override the default base workspace per request with X-Slate-Workspace",
 		},
+		"namespaces": map[string]any{
+			"context": "/mem/...",
+			"mounts":  "/mnt/<name>/...",
+			"system":  "/sys/mounts/<name>/...",
+		},
 		"actions": map[string]any{
 			"path":        "/_api/v1/actions",
 			"description": "Built-in action contracts and request or response fields",
@@ -281,8 +286,8 @@ func (h *Handler) handleHelp(w http.ResponseWriter, r *http.Request) {
 Slate API Index
 
 Path forms:
-- CLI and API paths use /mem/... (example: /mem/notes.md)
-- Mounted filesystem paths use ~/slate/mem/... when optional WebDAV mount mode is enabled and succeeds
+- CLI and API paths use /mem/... for local context, /mnt/<name>/... for materialized API mounts, and /sys/mounts/<name>/... for mount state
+- Mounted filesystem paths use ~/slate/... when optional WebDAV mount mode is enabled and succeeds
 
 CLI first:
 - prefer slate ls/read/write/search/stat/history/diff before reaching for HTTP

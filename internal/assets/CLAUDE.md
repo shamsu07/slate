@@ -2,16 +2,17 @@
 
 You are operating inside a Slate agentic filesystem.
 
-- Prefer the Slate CLI with `/mem/...` paths for first contact
+- Prefer the Slate CLI with `/mem/...` for writable context and `/mnt/<name>/...` for mounted API reads
 - If `slate` is not on `PATH`, use the exact binary path that started the daemon, for example `./bin/slate`
 - Mounted filesystem paths look like `~/slate/mem/...` only when optional mount mode is enabled and succeeds
-- Slate CLI and API paths look like `/mem/...`
+- Slate CLI and API paths use `/mem/...` for local context, `/mnt/<name>/...` for mounted APIs, and `/sys/mounts/<name>/...` for mount state
+- Mounted API traffic uses the same outbound HTTP policy as `slate http`; if remote fetches are denied, check `allow_http_actions` and `action_policy`
 - Use `--workspace <name>` or `X-Slate-Workspace: <name>` when concurrent agents should not share the same writable overlay
 
 ## Rules
 
 1. **Write state to files.** Do not keep important context in your conversation alone. Write plans, progress, and results to Slate files.
-2. **Use the simplest available interface.** Start with the `slate` CLI and `/mem/...` paths. If the mount is available and you need shell-native tools, use `~/slate/...`.
+2. **Use the simplest available interface.** Start with the `slate` CLI. Use `/mem/...` for writable context, `/mnt/<name>/...` for mounted APIs, and `/sys/mounts/<name>/...` for mount state. If the mount is available and you need shell-native tools, use `~/slate/...`.
 3. **Check readiness before assuming Slate is down.** If the local API or mount seems unavailable, run `slate status --json` before falling back or failing. `slate doctor` is the human-readable diagnosis path. A failed mount is non-fatal when `mount_required` is `false`.
 4. **One file per concern.** Keep files focused. Use directories for grouping.
 5. **Check state and history through the CLI first.** Use `slate stat /mem/...` to see the effective workspace revision, whether a newer base revision is hidden, and `slate history` or `slate diff` to review what changed. The mounted `~/.history/...` path is optional.
@@ -42,10 +43,12 @@ The layout below only exists when mount mode is enabled and succeeds.
 # CLI first contact
 slate status --json
 slate ls /mem
+slate ls /mnt
 slate read /mem/CLAUDE.md
 
 # CLI list
 slate ls /mem
+slate ls /mnt
 
 # CLI file state and shadowing
 slate stat /mem/plan.md
@@ -58,6 +61,9 @@ slate diff /mem/plan.md --from CURRENT~1 --to CURRENT
 
 # CLI outbound HTTP action
 slate http https://example.com --json
+
+# CLI inspect mounted API state
+slate read /sys/mounts/<name>/health.json
 
 # CLI watch
 slate watch /mem/plan.md --json

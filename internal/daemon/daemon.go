@@ -17,11 +17,9 @@ import (
 	"github.com/shxms/slate/internal/assets"
 	"github.com/shxms/slate/internal/fileutil"
 	"github.com/shxms/slate/internal/mount"
-	"github.com/shxms/slate/internal/provider"
-	"github.com/shxms/slate/internal/provider/memory"
 	"github.com/shxms/slate/internal/state"
 	"github.com/shxms/slate/internal/transport/webdav"
-	"github.com/shxms/slate/internal/vfs"
+	"github.com/shxms/slate/internal/workspace"
 	"github.com/shxms/slate/pkg/config"
 )
 
@@ -105,12 +103,10 @@ func run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("seeding CLAUDE.md: %w", err)
 	}
 
-	memProvider := memory.New(engine)
-	providers := map[string]provider.Provider{
-		memProvider.Prefix(): memProvider,
+	v, err := workspace.NewVFS(cfg, engine, baseSessionID)
+	if err != nil {
+		return fmt.Errorf("creating workspace: %w", err)
 	}
-
-	v := vfs.New(engine, baseSessionID, providers)
 
 	if err := writePID(cfg.PIDPath()); err != nil {
 		return fmt.Errorf("writing PID file: %w", err)

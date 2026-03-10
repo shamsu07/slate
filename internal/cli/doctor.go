@@ -100,7 +100,7 @@ func doctorDirectCLICommandCheck(out statusOutput) doctorCheck {
 		return doctorCheck{
 			level:  "OK",
 			label:  "direct",
-			detail: emptyIfBlank(out.DirectCLINote, "CLI file commands work with /mem/... paths even when the daemon is stopped"),
+			detail: emptyIfBlank(out.DirectCLINote, "CLI file commands work with /mem/..., /mnt/..., and /sys/... paths even when the daemon is stopped"),
 		}
 	}
 	return doctorCheck{
@@ -296,7 +296,7 @@ func doctorNextSteps(cfg config.Config, out statusOutput) []string {
 			steps = append(steps, fmt.Sprintf("If you want to bootstrap storage explicitly instead, run: %s init", slateCommand(cfg.SlateDir, "")))
 		}
 		if out.DirectCLIAvailable {
-			steps = append(steps, "Use /mem/... paths with the CLI even when the daemon is stopped")
+			steps = append(steps, "Use /mem/... for local context, /mnt/<name>/... for mounted APIs, and /sys/mounts/<name>/... for mount state even when the daemon is stopped")
 		}
 	case out.Running && !out.Reachable:
 		steps = append(steps, fmt.Sprintf("The daemon process exists but the API is not responding at %s", out.HealthPath))

@@ -62,6 +62,13 @@ func executeCmdWithInputErr(t *testing.T, input string, args ...string) (string,
 	httpBodyFromStdin = false
 	httpTimeoutMS = 0
 	httpJSON = false
+	authJSON = false
+	authEnvVar = ""
+	authHeader = "Authorization"
+	authPrefix = ""
+	mountFilePath = ""
+	mountJSON = false
+	mountReplace = false
 	watchTimeoutMS = 30000
 	watchSince = ""
 	watchJSON = false
@@ -97,6 +104,20 @@ func enableHTTPActions(t *testing.T, dir string) {
 	if err := cfg.Save(); err != nil {
 		t.Fatalf("save config: %v", err)
 	}
+}
+
+func writeMountManifest(t *testing.T, dir string, manifest map[string]any) string {
+	t.Helper()
+
+	data, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	path := filepath.Join(dir, "mount.json")
+	if err := os.WriteFile(path, append(data, '\n'), 0600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	return path
 }
 
 func TestInitCreatesDB(t *testing.T) {
@@ -300,6 +321,310 @@ func TestCLIHTTPJSONAndAuditLog(t *testing.T) {
 	}
 	if logs[0].Target != server.URL {
 		t.Fatalf("expected logged target %q, got %q", server.URL, logs[0].Target)
+	}
+}
+
+func TestCLIAuthMountReadInspectAndRefresh(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	enableHTTPActions(t, dir)
+
+	t.Setenv("SLATE_TEST_MOUNT_TOKEN", "secret-token")
+	executeCmd(t,
+		"auth", "add-header-env",
+		"--slate-dir", dir,
+		"--env", "SLATE_TEST_MOUNT_TOKEN",
+		"--header", "Authorization",
+		"--prefix", "Bearer",
+		"demo-auth",
+	)
+
+	issueBody := "Initial body"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer secret-token" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/issues":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"number": 123, "title": "First issue", "state": "open"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/issues/123":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 123,
+				"title":  "First issue",
+				"state":  "open",
+				"body":   issueBody,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	manifestPath := writeMountManifest(t, dir, map[string]any{
+		"version":      1,
+		"name":         "demo",
+		"kind":         "rest",
+		"base_url":     server.URL,
+		"auth_profile": "demo-auth",
+		"collections": []map[string]any{
+			{
+				"path":          "repos/{owner}/{repo}/issues",
+				"remote_path":   "/repos/{owner}/{repo}/issues",
+				"item_id_field": "number",
+				"title_field":   "title",
+				"summary_fields": []string{
+					"state",
+				},
+			},
+		},
+		"resources": []map[string]any{
+			{
+				"path":        "repos/{owner}/{repo}/issues/{number}",
+				"remote_path": "/repos/{owner}/{repo}/issues/{number}",
+				"title_field": "title",
+				"body_field":  "body",
+				"summary_fields": []string{
+					"state",
+				},
+			},
+		},
+	})
+
+	executeCmd(t, "mount", "add", "--slate-dir", dir, "-f", manifestPath)
+
+	if out := executeCmd(t, "mount", "list", "--slate-dir", dir); !strings.Contains(out, "demo") {
+		t.Fatalf("expected mount list to include demo, got: %s", out)
+	}
+	if out := executeCmd(t, "auth", "inspect", "--slate-dir", dir, "demo-auth"); !strings.Contains(out, "ready: true") {
+		t.Fatalf("expected auth inspect readiness, got: %s", out)
+	}
+	if out := executeCmd(t, "ls", "--slate-dir", dir, "/mnt"); !strings.Contains(out, "demo/") {
+		t.Fatalf("expected /mnt to include demo, got: %s", out)
+	}
+
+	collectionList := executeCmd(t, "ls", "--slate-dir", dir, "/mnt/demo/repos/acme/widget/issues")
+	if !strings.Contains(collectionList, "123/") || !strings.Contains(collectionList, "data.json") {
+		t.Fatalf("expected mounted collection entries, got: %s", collectionList)
+	}
+
+	resourceJSON := executeCmd(t, "read", "--slate-dir", dir, "/mnt/demo/repos/acme/widget/issues/123/data.json")
+	if !strings.Contains(resourceJSON, `"body": "Initial body"`) {
+		t.Fatalf("expected full resource body, got: %s", resourceJSON)
+	}
+
+	healthJSON := executeCmd(t, "read", "--slate-dir", dir, "/sys/mounts/demo/health.json")
+	if !strings.Contains(healthJSON, `"auth_ready": true`) {
+		t.Fatalf("expected auth_ready in health, got: %s", healthJSON)
+	}
+
+	issueBody = "Updated body"
+	executeCmd(t, "mount", "refresh", "--slate-dir", dir, "demo", "repos/acme/widget/issues/123")
+	resourceJSON = executeCmd(t, "read", "--slate-dir", dir, "/mnt/demo/repos/acme/widget/issues/123/data.json")
+	if !strings.Contains(resourceJSON, `"body": "Updated body"`) {
+		t.Fatalf("expected refreshed resource body, got: %s", resourceJSON)
+	}
+}
+
+func TestCLIMountedActionJob(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	enableHTTPActions(t, dir)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/repos/acme/widget/issues" {
+			http.NotFound(w, r)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatalf("read request body: %v", err)
+		}
+		_ = r.Body.Close()
+		if r.Header.Get("Idempotency-Key") != "job-1" {
+			t.Fatalf("expected Idempotency-Key header, got %q", r.Header.Get("Idempotency-Key"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"received": string(body),
+			"status":   "created",
+		})
+	}))
+	defer server.Close()
+
+	manifestPath := writeMountManifest(t, dir, map[string]any{
+		"version":  1,
+		"name":     "demo",
+		"kind":     "rest",
+		"base_url": server.URL,
+		"actions": []map[string]any{
+			{
+				"name":        "create",
+				"target_dir":  "repos/{owner}/{repo}/issues",
+				"method":      "POST",
+				"remote_path": "/repos/{owner}/{repo}/issues",
+			},
+		},
+	})
+	executeCmd(t, "mount", "add", "--slate-dir", dir, "-f", manifestPath)
+
+	executeCmd(t,
+		"write",
+		"--slate-dir", dir,
+		"/mnt/demo/repos/acme/widget/issues/.actions/create/jobs/job-1/input.json",
+		`{"title":"Ship it","body":"Now","_slate":{"idempotency_key":"job-1"}}`,
+	)
+
+	statusJSON := executeCmd(t, "read", "--slate-dir", dir, "/mnt/demo/repos/acme/widget/issues/.actions/create/jobs/job-1/status.json")
+	if !strings.Contains(statusJSON, `"state": "succeeded"`) {
+		t.Fatalf("expected successful job status, got: %s", statusJSON)
+	}
+
+	resultJSON := executeCmd(t, "read", "--slate-dir", dir, "/mnt/demo/repos/acme/widget/issues/.actions/create/jobs/job-1/result.json")
+	if !strings.Contains(resultJSON, `"status_code": 201`) {
+		t.Fatalf("expected 201 result, got: %s", resultJSON)
+	}
+	var resultPayload map[string]any
+	if err := json.Unmarshal([]byte(resultJSON), &resultPayload); err != nil {
+		t.Fatalf("decode job result: %v", err)
+	}
+	body, _ := resultPayload["body"].(string)
+	if !strings.Contains(body, `"status":"created"`) {
+		t.Fatalf("expected remote response body in result, got: %s", resultJSON)
+	}
+}
+
+func TestCLIMountedReadRequiresHTTPActions(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+
+	manifestPath := writeMountManifest(t, dir, map[string]any{
+		"version":  1,
+		"name":     "demo",
+		"kind":     "rest",
+		"base_url": "https://api.example.com",
+		"resources": []map[string]any{
+			{
+				"path":        "items/{id}",
+				"remote_path": "/items/{id}",
+			},
+		},
+	})
+	executeCmd(t, "mount", "add", "--slate-dir", dir, "-f", manifestPath)
+
+	if _, err := executeCmdErr(t, "read", "--slate-dir", dir, "/mnt/demo/items/123/data.json"); err == nil || !strings.Contains(err.Error(), "HTTP actions are disabled") {
+		t.Fatalf("expected mounted read to enforce HTTP policy, got: %v", err)
+	}
+}
+
+func TestCLIInvalidMountManifestDoesNotBreakMem(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+
+	if err := os.MkdirAll(filepath.Join(dir, "mounts"), 0700); err != nil {
+		t.Fatalf("mkdir mounts: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "mounts", "bad.json"), []byte(`{"version":1,"name":"bad","kind":"rest","base_url":"http://example.com","resources":[{"path":"oops"}]}`), 0600); err != nil {
+		t.Fatalf("write invalid manifest: %v", err)
+	}
+
+	executeCmd(t, "write", "--slate-dir", dir, "/mem/notes.md", "still works")
+	if got := executeCmd(t, "read", "--slate-dir", dir, "/mem/notes.md"); got != "still works" {
+		t.Fatalf("expected /mem read to survive invalid mount manifest, got: %q", got)
+	}
+	if out := executeCmd(t, "ls", "--slate-dir", dir, "/mnt"); strings.TrimSpace(out) != "" {
+		t.Fatalf("expected invalid mounts to be ignored by /mnt listing, got: %q", out)
+	}
+}
+
+func TestCLIMountedActionJobFailureReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	enableHTTPActions(t, dir)
+
+	manifestPath := writeMountManifest(t, dir, map[string]any{
+		"version":  1,
+		"name":     "demo",
+		"kind":     "rest",
+		"base_url": "http://127.0.0.1:1",
+		"actions": []map[string]any{
+			{
+				"name":        "create",
+				"target_dir":  "items",
+				"method":      "POST",
+				"remote_path": "/items",
+			},
+		},
+	})
+	executeCmd(t, "mount", "add", "--slate-dir", dir, "-f", manifestPath)
+
+	if _, err := executeCmdErr(t, "write", "--slate-dir", dir, "/mnt/demo/items/.actions/create/jobs/job-1/input.json", `{"name":"x"}`); err == nil {
+		t.Fatal("expected mounted action failure to return a CLI error")
+	}
+
+	statusJSON := executeCmd(t, "read", "--slate-dir", dir, "/mnt/demo/items/.actions/create/jobs/job-1/status.json")
+	if !strings.Contains(statusJSON, `"state": "failed"`) {
+		t.Fatalf("expected failed job status, got: %s", statusJSON)
+	}
+}
+
+func TestCLIMountReplaceClearsStaleCache(t *testing.T) {
+	dir := t.TempDir()
+	executeCmd(t, "init", "--slate-dir", dir)
+	enableHTTPActions(t, dir)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/old/123":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "123", "value": "old"})
+		case "/new/123":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "123", "value": "new"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	manifestPath := writeMountManifest(t, dir, map[string]any{
+		"version":  1,
+		"name":     "demo",
+		"kind":     "rest",
+		"base_url": server.URL,
+		"resources": []map[string]any{
+			{
+				"path":        "old/{id}",
+				"remote_path": "/old/{id}",
+			},
+		},
+	})
+	executeCmd(t, "mount", "add", "--slate-dir", dir, "-f", manifestPath)
+	executeCmd(t, "read", "--slate-dir", dir, "/mnt/demo/old/123/data.json")
+
+	manifestPath = writeMountManifest(t, dir, map[string]any{
+		"version":  1,
+		"name":     "demo",
+		"kind":     "rest",
+		"base_url": server.URL,
+		"resources": []map[string]any{
+			{
+				"path":        "new/{id}",
+				"remote_path": "/new/{id}",
+			},
+		},
+	})
+	executeCmd(t, "mount", "add", "--slate-dir", dir, "--replace", "-f", manifestPath)
+
+	out := executeCmd(t, "ls", "--slate-dir", dir, "/mnt/demo")
+	if strings.Contains(out, "old/") || !strings.Contains(out, "new/") {
+		t.Fatalf("expected replaced mount to expose only new state, got: %q", out)
+	}
+	if _, err := executeCmdErr(t, "read", "--slate-dir", dir, "/mnt/demo/old/123/data.json"); err == nil {
+		t.Fatal("expected stale cached path to be removed after mount replacement")
 	}
 }
 
