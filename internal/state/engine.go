@@ -166,7 +166,7 @@ func (e *Engine) Write(sessionID, path string, data []byte) (CommitID, error) {
 		if err != nil {
 			return "", err
 		}
-		commitID := computeCommitID(parentID, path, hashContent(data), now)
+		commitID := computeCommitID(sessionID, parentID, path, "write", hashContent(data), now)
 
 		_, err = tx.Exec(`INSERT INTO commits (id, parent_id, session_id, path, op, timestamp) VALUES (?, NULLIF(?, ''), ?, ?, 'write', ?)`,
 			commitID, parentID, sessionID, path, now.Format(time.RFC3339Nano))
@@ -205,7 +205,7 @@ func (e *Engine) Delete(sessionID, path string) (CommitID, error) {
 			return "", err
 		}
 		h := sha256.Sum256(nil)
-		commitID := computeCommitID(parentID, path, h[:], now)
+		commitID := computeCommitID(sessionID, parentID, path, "delete", h[:], now)
 
 		_, err = tx.Exec(`INSERT INTO commits (id, parent_id, session_id, path, op, timestamp) VALUES (?, NULLIF(?, ''), ?, ?, 'delete', ?)`,
 			commitID, parentID, sessionID, path, now.Format(time.RFC3339Nano))

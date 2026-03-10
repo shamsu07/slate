@@ -230,6 +230,36 @@ func TestWebDAVMkcolRejectsUnsupportedEmptyDirectory(t *testing.T) {
 	}
 }
 
+func TestWebDAVRejectsNonLoopbackHostHeader(t *testing.T) {
+	_, addr := newTestTransport(t)
+
+	req, _ := http.NewRequest("GET", addr+"/mem/test.md", http.NoBody)
+	req.Host = "evil.example"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET with hostile host: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for hostile host header, got %d", resp.StatusCode)
+	}
+}
+
+func TestWebDAVRejectsNonLoopbackOrigin(t *testing.T) {
+	_, addr := newTestTransport(t)
+
+	req, _ := http.NewRequest("GET", addr+"/mem/test.md", http.NoBody)
+	req.Header.Set("Origin", "https://evil.example")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET with hostile origin: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for hostile origin, got %d", resp.StatusCode)
+	}
+}
+
 func TestWebDAVDeleteDirectoryRecursively(t *testing.T) {
 	_, addr := newTestTransport(t)
 

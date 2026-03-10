@@ -154,9 +154,11 @@ func (h *Handler) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 			"system":  "/sys/mounts/<name>/...",
 		},
 		"actions": map[string]any{
-			"path":        "/_api/v1/actions",
-			"description": "Built-in action contracts and request or response fields",
-			"items":       actionContracts(),
+			"path":         "/_api/v1/actions",
+			"description":  "Built-in action contracts and request or response fields",
+			"exec_enabled": h.cfg.AllowExecActions,
+			"http_enabled": h.cfg.AllowHTTPActions,
+			"items":        actionContracts(),
 		},
 		"stats": map[string]any{
 			"method":      http.MethodGet,
@@ -327,6 +329,8 @@ Actions:
 Notes:
 - /_api/v1/files/* is the direct resource interface for normal file IO
 - /_api/v1/actions/read and /_api/v1/actions/write are action-shaped equivalents for callers that only speak POST action invocations
+- exec actions are disabled until allow_exec_actions=true
+- outbound HTTP actions are disabled until allow_http_actions=true
 - mount_status=failed is non-fatal when mount_required=false
 - CURRENT means the effective file content for this workspace
 - HEAD means the newest visible commit across this workspace and base
@@ -361,6 +365,7 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"status":              "ok",
 		"version":             config.Version,
 		"actions":             []string{"exec", "http", "read", "write"},
+		"exec_enabled":        h.cfg.AllowExecActions,
 		"http_enabled":        h.cfg.AllowHTTPActions,
 		"action_policy":       h.cfg.ActionPolicy,
 		"history_depth_limit": vfs.HistoryDepthLimit(),
@@ -992,7 +997,7 @@ func actionContracts() map[string]any {
 		"exec": map[string]any{
 			"method":      http.MethodPost,
 			"path":        "/_api/v1/actions/exec",
-			"description": "Run one local command without a shell",
+			"description": "Run one local command without a shell when allow_exec_actions is enabled",
 			"request": map[string]any{
 				"required": []string{"command"},
 				"optional": []string{"args", "cwd", "env", "timeout_ms"},

@@ -32,10 +32,12 @@ type DirEntry struct {
 	ModTime string
 }
 
-func computeCommitID(parentID, path string, contentHash []byte, ts time.Time) CommitID {
+func computeCommitID(sessionID, parentID, path, op string, contentHash []byte, ts time.Time) CommitID {
 	h := sha256.New()
+	h.Write([]byte(sessionID))
 	h.Write([]byte(parentID))
 	h.Write([]byte(path))
+	h.Write([]byte(op))
 	h.Write(contentHash)
 	h.Write([]byte(ts.Format(time.RFC3339Nano)))
 	return fmt.Sprintf("%x", h.Sum(nil))

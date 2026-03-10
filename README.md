@@ -18,6 +18,10 @@ Slate makes context part of the operating environment instead of another prompt 
 
 ## Quick Start
 
+Requirements:
+- Go 1.25+
+- a working C toolchain because `github.com/mattn/go-sqlite3` requires CGO
+
 ```bash
 make build
 ./bin/slate daemon
@@ -121,6 +125,7 @@ Current implementation notes:
 - only `rest` mounts are implemented
 - mount manifests are stored under `~/.slate/mounts`
 - auth profiles reference environment variables instead of storing raw secrets in manifests
+- mounted snapshot files under `/mnt/...` and `/sys/mounts/...` are shared base materializations; per-workspace isolation applies to workspace-local files and job outputs, not cached remote snapshots
 - mounted resource files are read-only projections; remote queries and mutations go through explicit job directories
 - mounted remote calls obey the existing outbound HTTP policy; set `allow_http_actions: true` and use `action_policy.max_http_timeout_ms` when you need tighter ceilings
 
@@ -235,7 +240,7 @@ curl -H "X-Slate-Workspace: agent-a" http://localhost:36587/_api/v1/history/mem/
 Slate v1 exposes four built-in action types:
 
 ```bash
-# Exec a local command without a shell
+# Exec is disabled by default and must be enabled in config
 curl -X POST http://localhost:36587/_api/v1/actions/exec \
   -d '{"command":"go","args":["env","GOOS"],"env":{"FOO":"bar"},"timeout_ms":5000}'
 
@@ -263,6 +268,8 @@ slate http https://example.com --json
 - `error`
 
 The exec and HTTP actions can also be constrained through local config:
+- `allow_exec_actions`
+- `allow_http_actions`
 - `allowed_exec_commands`
 - `allowed_exec_roots`
 - `max_exec_timeout_ms`
@@ -286,6 +293,7 @@ Errors are machine-readable:
 
 `GET /_api/v1/health` reports:
 - enabled action types
+- whether local exec is enabled
 - whether outbound HTTP is enabled
 - the active action policy
 - whether mount mode is enabled
@@ -332,6 +340,7 @@ Slate keeps local configuration in `~/.slate/config.json`:
   "mount_enabled": true,
   "mount_point": "/home/you/slate",
   "webdav_port": 36587,
+  "allow_exec_actions": false,
   "allow_http_actions": false,
   "action_policy": {
     "allowed_exec_commands": ["go", "git"],
@@ -342,18 +351,28 @@ Slate keeps local configuration in `~/.slate/config.json`:
 }
 ```
 
-The default flow needs no manual editing. Advanced users can change the data directory, enable the optional mount mode, choose the mount point and port, and tune outbound HTTP behavior and action policy limits.
+The default flow needs no manual editing. Advanced users can change the data directory, enable the optional mount mode, choose the mount point and port, and tune native action behavior.
+
+Security defaults:
+- local command execution is disabled until `allow_exec_actions` is set to `true`
+- outbound HTTP is disabled until `allow_http_actions` is set to `true`
+- when exec is enabled, restrict it with `allowed_exec_commands` and `allowed_exec_roots`
 
 ## Build And Test
 
 ```bash
 make build
+make lint
 make test
 ```
 
-Requirements:
-- Go 1.25+
-- `CGO_ENABLED=1` for SQLite
+The CI workflow runs `gofmt`, `go vet`, `go test`, `go test -race`, and `golangci-lint`.
+
+## Open Source
+
+- See `CONTRIBUTING.md` for contribution and review expectations.
+- See `SECURITY.md` for vulnerability reporting guidance.
+- `CODEOWNERS` defines the default review owner.
 
 ## References
 

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shxms/slate/internal/fileutil"
 	"github.com/shxms/slate/internal/state"
 	"github.com/shxms/slate/internal/vfs"
 	"github.com/shxms/slate/pkg/config"
@@ -173,6 +174,11 @@ func (s *Service) Exec(req ExecRequest) (ExecResult, error) {
 		"timeout_ms_requested": req.TimeoutMS,
 	}
 
+	if !s.cfg.AllowExecActions {
+		err := fmt.Errorf("%w: exec actions are disabled; set allow_exec_actions to true to enable local command execution", ErrDenied)
+		s.recordAction("exec", req.Command, "denied", inputSummary, nil, err.Error(), start, time.Now().UTC())
+		return ExecResult{}, err
+	}
 	if err := validateExecRequest(req, s.cfg.ActionPolicy); err != nil {
 		s.recordAction("exec", req.Command, statusForError(err), inputSummary, nil, err.Error(), start, time.Now().UTC())
 		return ExecResult{}, err
@@ -406,7 +412,7 @@ func ReadJSON(r io.Reader, dst any) error {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return fmt.Errorf("%w: missing JSON body", ErrInvalid)
 	}
-	if err := json.Unmarshal(data, dst); err != nil {
+	if err := fileutil.DecodeJSONStrict(data, dst); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	return nil

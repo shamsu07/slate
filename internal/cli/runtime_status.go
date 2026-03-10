@@ -110,6 +110,7 @@ func baseStatusOutput(cfg config.Config) statusOutput {
 		ConfigPath:         cfg.ConfigPath(),
 		PIDPath:            cfg.PIDPath(),
 		WebDAVPort:         cfg.WebDAVPort,
+		AllowExecActions:   cfg.AllowExecActions,
 		AllowHTTPActions:   cfg.AllowHTTPActions,
 		ActionPolicy:       cfg.ActionPolicy,
 	}

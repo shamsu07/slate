@@ -101,6 +101,7 @@ func TestHTTPTimeoutCeiling(t *testing.T) {
 func TestExecRespectsActionPolicy(t *testing.T) {
 	root := t.TempDir()
 	svc := newTestService(t, config.Config{
+		AllowExecActions: true,
 		ActionPolicy: config.ActionPolicy{
 			AllowedExecCommands: []string{"go"},
 			AllowedExecRoots:    []string{root},
@@ -138,6 +139,7 @@ func TestExecReturnsErrorForNonZeroExit(t *testing.T) {
 		t.Fatalf("os.Executable: %v", err)
 	}
 	svc := newTestService(t, config.Config{
+		AllowExecActions: true,
 		ActionPolicy: config.ActionPolicy{
 			AllowedExecCommands: []string{exe},
 			AllowedExecRoots:    []string{root},
@@ -174,6 +176,7 @@ func TestExecReturnsErrorOnTimeout(t *testing.T) {
 		t.Fatalf("os.Executable: %v", err)
 	}
 	svc := newTestService(t, config.Config{
+		AllowExecActions: true,
 		ActionPolicy: config.ActionPolicy{
 			AllowedExecCommands: []string{exe},
 			AllowedExecRoots:    []string{root},
@@ -202,7 +205,7 @@ func TestExecReturnsErrorOnTimeout(t *testing.T) {
 }
 
 func TestExecReturnsEffectiveCwdWhenOmitted(t *testing.T) {
-	svc := newTestService(t, config.Config{})
+	svc := newTestService(t, config.Config{AllowExecActions: true})
 
 	result, err := svc.Exec(ExecRequest{
 		Command: "go",
@@ -218,6 +221,22 @@ func TestExecReturnsEffectiveCwdWhenOmitted(t *testing.T) {
 	}
 	if result.Cwd != wd {
 		t.Fatalf("expected effective cwd %q, got %q", wd, result.Cwd)
+	}
+}
+
+func TestExecDisabledByDefault(t *testing.T) {
+	svc := newTestService(t, config.Config{})
+
+	if _, err := svc.Exec(ExecRequest{Command: "go", Args: []string{"env", "GOOS"}}); !errors.Is(err, ErrDenied) {
+		t.Fatalf("expected denied exec when allow_exec_actions=false, got %v", err)
+	}
+}
+
+func TestReadJSONRejectsUnknownFields(t *testing.T) {
+	var req ExecRequest
+	err := ReadJSON(strings.NewReader(`{"command":"go","bogus":true}`), &req)
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected invalid request error, got %v", err)
 	}
 }
 

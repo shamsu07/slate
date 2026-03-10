@@ -73,6 +73,7 @@ func decodeJSON(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
 
 func TestAPIHealth(t *testing.T) {
 	cfg := config.DefaultConfig()
+	cfg.AllowExecActions = true
 	cfg.ActionPolicy = config.ActionPolicy{
 		AllowedExecCommands: []string{"go"},
 		MaxExecTimeoutMS:    1000,
@@ -92,6 +93,9 @@ func TestAPIHealth(t *testing.T) {
 	}
 	if m["http_enabled"] != false {
 		t.Fatalf("expected http_enabled false, got %v", m["http_enabled"])
+	}
+	if m["exec_enabled"] != true {
+		t.Fatalf("expected exec_enabled true, got %v", m["exec_enabled"])
 	}
 	if m["history_depth_limit"].(float64) != float64(vfs.HistoryDepthLimit()) {
 		t.Fatalf("unexpected history depth limit: %v", m["history_depth_limit"])
@@ -865,7 +869,9 @@ func TestAPIActionWriteRead(t *testing.T) {
 }
 
 func TestAPIActionExec(t *testing.T) {
-	h, _ := newTestHandler(t)
+	cfg := config.DefaultConfig()
+	cfg.AllowExecActions = true
+	h, _ := newTestHandlerWithConfig(t, cfg)
 
 	w := doReq(t, h, "POST", "/_api/v1/actions/exec", `{"command":"go","args":["env","GOOS"]}`)
 	if w.Code != 200 {
@@ -890,6 +896,7 @@ func TestAPIActionExec(t *testing.T) {
 
 func TestAPIActionExecDeniedByPolicy(t *testing.T) {
 	cfg := config.DefaultConfig()
+	cfg.AllowExecActions = true
 	cfg.ActionPolicy = config.ActionPolicy{
 		AllowedExecCommands: []string{"git"},
 	}
@@ -920,10 +927,12 @@ func TestAPIActionExecUsesInjectedService(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	handlerCfg := config.DefaultConfig()
+	handlerCfg.AllowExecActions = true
 	handlerCfg.ActionPolicy = config.ActionPolicy{
 		AllowedExecCommands: []string{"git"},
 	}
 	actionCfg := config.DefaultConfig()
+	actionCfg.AllowExecActions = true
 	actionCfg.ActionPolicy = config.ActionPolicy{
 		AllowedExecCommands: []string{"go"},
 	}
@@ -936,7 +945,9 @@ func TestAPIActionExecUsesInjectedService(t *testing.T) {
 }
 
 func TestAPIActionExecReturnsResultPayloadOnFailure(t *testing.T) {
-	h, _ := newTestHandler(t)
+	cfg := config.DefaultConfig()
+	cfg.AllowExecActions = true
+	h, _ := newTestHandlerWithConfig(t, cfg)
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -950,6 +961,34 @@ func TestAPIActionExecReturnsResultPayloadOnFailure(t *testing.T) {
 	m := decodeJSON(t, w)
 	if m["exit_code"].(float64) != 7 {
 		t.Fatalf("expected exit_code 7, got %v", m["exit_code"])
+	}
+}
+
+func TestAPIActionExecDisabledByDefault(t *testing.T) {
+	h, _ := newTestHandler(t)
+
+	w := doReq(t, h, "POST", "/_api/v1/actions/exec", `{"command":"go","args":["env","GOOS"]}`)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403, got %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["error"] != "denied" {
+		t.Fatalf("expected denied error, got %v", m["error"])
+	}
+}
+
+func TestAPIRejectsUnknownJSONFields(t *testing.T) {
+	wCfg := config.DefaultConfig()
+	wCfg.AllowExecActions = true
+	h, _ := newTestHandlerWithConfig(t, wCfg)
+
+	w := doReq(t, h, "POST", "/_api/v1/actions/exec", `{"command":"go","args":["env","GOOS"],"bogus":true}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	m := decodeJSON(t, w)
+	if m["error"] != "invalid_request" {
+		t.Fatalf("expected invalid_request, got %v", m["error"])
 	}
 }
 

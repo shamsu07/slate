@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"strings"
@@ -69,7 +70,7 @@ func (t *Transport) Serve(ctx context.Context) error {
 	mux.Handle("/", wdHandler)
 
 	t.server = &http.Server{
-		Handler:      mux,
+		Handler:      t.loopbackGuard(mux),
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 30 * time.Second,
 	}
@@ -123,6 +124,56 @@ func (t *Transport) Addr() string {
 	return t.addr
 }
 
+func (t *Transport) loopbackGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isAllowedLoopbackHost(r.Host) {
+			t.logger.Warn("rejected non-loopback host", "host", r.Host, "path", r.URL.Path)
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if !isAllowedLoopbackOrigin(r.Header.Get("Origin")) {
+			t.logger.Warn("rejected non-loopback origin", "origin", r.Header.Get("Origin"), "path", r.URL.Path)
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isAllowedLoopbackOrigin(origin string) bool {
+	origin = strings.TrimSpace(origin)
+	if origin == "" {
+		return true
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return isAllowedLoopbackHost(parsed.Host)
+}
+
+func isAllowedLoopbackHost(raw string) bool {
+	host := strings.TrimSpace(raw)
+	if host == "" {
+		return false
+	}
+	if strings.HasPrefix(host, "[") && strings.Contains(host, "]") {
+		if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+			host = parsedHost
+		}
+	} else if strings.Count(host, ":") == 1 {
+		if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+			host = parsedHost
+		}
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // webdavFS implements webdav.FileSystem
 type webdavFS struct {
 	vfs *vfs.VFS
@@ -162,14 +213,20 @@ func (wfs *webdavFS) OpenFile(ctx context.Context, name string, flag int, perm o
 			buf:     nil,
 			wrFlag:  true,
 			created: true,
+			modTime: time.Now().UTC(),
 		}, nil
 	}
 
 	if isDir {
+		modTime := time.Unix(0, 0).UTC()
+		if meta, err := wfs.vfs.Stat(name); err == nil {
+			modTime = parseModTime(meta.ModTime)
+		}
 		return &webdavFile{
-			vfs:   wfs.vfs,
-			name:  name,
-			isDir: true,
+			vfs:     wfs.vfs,
+			name:    name,
+			isDir:   true,
+			modTime: modTime,
 		}, nil
 	}
 
@@ -182,11 +239,17 @@ func (wfs *webdavFS) OpenFile(ctx context.Context, name string, flag int, perm o
 					name:    name,
 					wrFlag:  true,
 					created: true,
+					modTime: time.Now().UTC(),
 				}, nil
 			}
 			return nil, os.ErrNotExist
 		}
 		return nil, err
+	}
+
+	modTime := time.Unix(0, 0).UTC()
+	if meta, err := wfs.vfs.Stat(name); err == nil {
+		modTime = parseModTime(meta.ModTime)
 	}
 
 	writable := flag&(os.O_WRONLY|os.O_RDWR|os.O_TRUNC) != 0
@@ -195,10 +258,11 @@ func (wfs *webdavFS) OpenFile(ctx context.Context, name string, flag int, perm o
 	}
 
 	return &webdavFile{
-		vfs:    wfs.vfs,
-		name:   name,
-		buf:    data,
-		wrFlag: writable,
+		vfs:     wfs.vfs,
+		name:    name,
+		buf:     data,
+		wrFlag:  writable,
+		modTime: modTime,
 	}, nil
 }
 
@@ -240,6 +304,7 @@ type webdavFile struct {
 	wrFlag  bool
 	dirty   bool
 	created bool
+	modTime time.Time
 }
 
 func (f *webdavFile) Close() error {
@@ -298,6 +363,7 @@ func (f *webdavFile) Write(p []byte) (int, error) {
 	n := copy(f.buf[f.off:], p)
 	f.off += int64(n)
 	f.dirty = true
+	f.modTime = time.Now().UTC()
 	return n, nil
 }
 
@@ -323,9 +389,10 @@ func (f *webdavFile) Readdir(count int) ([]fs.FileInfo, error) {
 
 func (f *webdavFile) Stat() (fs.FileInfo, error) {
 	return &fileInfo{
-		name:  baseName(f.name),
-		size:  int64(len(f.buf)),
-		isDir: f.isDir,
+		name:    baseName(f.name),
+		size:    int64(len(f.buf)),
+		isDir:   f.isDir,
+		modTime: f.modTime,
 	}, nil
 }
 
@@ -347,7 +414,7 @@ func (fi *fileInfo) Mode() fs.FileMode {
 }
 func (fi *fileInfo) ModTime() time.Time {
 	if fi.modTime.IsZero() {
-		return time.Now()
+		return time.Unix(0, 0).UTC()
 	}
 	return fi.modTime
 }

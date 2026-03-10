@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/shxms/slate/internal/fileutil"
 	"github.com/shxms/slate/pkg/config"
 )
 
@@ -120,7 +121,7 @@ func LoadPath(path string) (Manifest, error) {
 		return Manifest{}, err
 	}
 	var manifest Manifest
-	if err := json.Unmarshal(data, &manifest); err != nil {
+	if err := fileutil.DecodeJSONStrict(data, &manifest); err != nil {
 		return Manifest{}, fmt.Errorf("decoding mount manifest %s: %w", path, err)
 	}
 	if err := manifest.Validate(); err != nil {
@@ -140,7 +141,7 @@ func Save(cfg config.Config, manifest Manifest) error {
 	if err != nil {
 		return fmt.Errorf("encoding mount manifest: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(cfg.MountsDir(), manifest.Name+".json"), append(data, '\n'), 0600); err != nil {
+	if err := fileutil.WritePrivateFile(filepath.Join(cfg.MountsDir(), manifest.Name+".json"), append(data, '\n')); err != nil {
 		return fmt.Errorf("writing mount manifest: %w", err)
 	}
 	return nil

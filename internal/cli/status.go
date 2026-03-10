@@ -36,6 +36,7 @@ type statusOutput struct {
 	PIDFilePresent   bool                `json:"pid_file_present"`
 	StatusFileExists bool                `json:"status_file_present"`
 	WebDAVPort       int                 `json:"webdav_port"`
+	AllowExecActions bool                `json:"allow_exec_actions"`
 	AllowHTTPActions bool                `json:"allow_http_actions"`
 	ActionPolicy     config.ActionPolicy `json:"action_policy,omitempty"`
 }
